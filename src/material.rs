@@ -1,0 +1,91 @@
+//! The stickman's flat black material.
+//!
+//! A stickman is a silhouette: solid black, unlit, no shading. That is the whole look, and it is
+//! also why it cannot be a `StandardMaterial` with a black base colour — PBR would still put a
+//! specular highlight on it and give the limbs a plastic sheen.
+//!
+//! # The material swap
+//!
+//! glTF hands every mesh a `StandardMaterial`, so the swap happens after the scene loads, matched
+//! on the *material* name from Blender rather than the mesh or node name. That is deliberate: a
+//! character gets re-modelled and its meshes renamed far more often than its material slots do.
+
+use bevy::asset::embedded_asset;
+use bevy::gltf::GltfMaterialName;
+use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::shader::ShaderRef;
+use bevy::world_serialization::WorldInstanceReady;
+
+/// Which Blender material slot gets replaced.
+const BODY_MATERIAL: &str = "Body";
+
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+pub struct StickmanMaterial {}
+
+impl Material for StickmanMaterial {
+    fn fragment_shader() -> ShaderRef {
+        // Embedded rather than loaded from the game's `assets/`. `AssetServer` resolves against
+        // the *application's* asset root and Bevy has no crate-asset mechanism, so a path here
+        // would make every consumer copy the shader into their own assets folder and keep it in
+        // sync. The mesh and the glTF still have to be copied — see the crate docs — but a shader
+        // nobody is meant to edit does not.
+        "embedded://bevy_stickman/stickman.wgsl".into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Opaque
+    }
+}
+
+/// Marks a rig whose body meshes should get [`StickmanMaterial`].
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Stickman;
+
+#[derive(Resource)]
+struct StickmanMaterialHandle(Handle<StickmanMaterial>);
+
+pub struct StickmanMaterialPlugin;
+
+impl Plugin for StickmanMaterialPlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "shaders/stickman.wgsl");
+        app.add_plugins(MaterialPlugin::<StickmanMaterial>::default())
+            .add_observer(swap_body_material);
+    }
+
+    fn finish(&self, app: &mut App) {
+        // In `finish` because `Assets<StickmanMaterial>` only exists once `MaterialPlugin` has
+        // built, and plugin build order is not something a consumer should have to know.
+        let handle = app
+            .world_mut()
+            .resource_mut::<Assets<StickmanMaterial>>()
+            .add(StickmanMaterial {});
+        app.insert_resource(StickmanMaterialHandle(handle));
+    }
+}
+
+fn swap_body_material(
+    ready: On<WorldInstanceReady>,
+    mut commands: Commands,
+    stickmen: Query<&Stickman>,
+    children: Query<&Children>,
+    material_names: Query<&GltfMaterialName>,
+    handle: Res<StickmanMaterialHandle>,
+) {
+    if !stickmen.contains(ready.entity) {
+        return;
+    }
+    for descendant in children.iter_descendants(ready.entity) {
+        let Ok(name) = material_names.get(descendant) else {
+            continue;
+        };
+        if name.0.as_str() != BODY_MATERIAL {
+            continue;
+        }
+        commands
+            .entity(descendant)
+            .remove::<MeshMaterial3d<StandardMaterial>>()
+            .insert(MeshMaterial3d(handle.0.clone()));
+    }
+}
