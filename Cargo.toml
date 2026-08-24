@@ -1,0 +1,19 @@
+[package]
+name = "bevy_stickman"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A procedurally animated stickman for Bevy: two-bone IK, foot placement, and a flat-shaded material."
+repository = "https://github.com/Sigma-studios/bevy_stickman"
+
+# Detached from any parent workspace, the same way `socks` is.
+[workspace]
+
+[dependencies]
+bevy = "0.19"
+avian3d = "0.7"
+
+[lints.clippy]
+# Bevy injects system arguments, so systems naturally take more than seven.
+too_many_arguments = "allow"
+type_complexity = "allow"
