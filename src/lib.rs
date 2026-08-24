@@ -6,8 +6,10 @@
 //! two-bone chain, which has a closed form, and the crate that used to provide it is abandoned
 //! behind an unpinned git dependency.
 
+pub mod ik;
 pub mod two_bone;
 
 pub mod prelude {
+    pub use crate::ik::{IkChain, IkPlugin, IkResult};
     pub use crate::two_bone::{self, Reach, Solution};
 }

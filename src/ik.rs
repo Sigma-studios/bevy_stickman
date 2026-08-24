@@ -1,0 +1,326 @@
+//! Driving a rig's bones from [`two_bone`].
+//!
+//! The old crate put an `IkConstraint` on the end-effector bone with a `chain_length`, and walked
+//! that many parents up. [`IkChain`] keeps the same shape — it goes on the ankle or the wrist, and
+//! the knee and hip are found by walking up two parents — because that is what a glTF skeleton
+//! gives you and it means no rig authoring changes.
+//!
+//! # Why this writes rotations and not positions
+//!
+//! A skeleton is a transform hierarchy: the only thing that can move an ankle is rotating the bones
+//! above it. So the solver's answer, which is *positions* for the joint and the end, has to be
+//! turned back into two rotations. Both are computed from the same snapshot of the hierarchy in one
+//! pass, with the second accounting for the fact that the first has already swung the joint — see
+//! [`solve_chains`]. Doing it in two passes with a transform propagation in between would work too,
+//! and would cost a whole extra propagation of every bone in the rig.
+
+use bevy::prelude::*;
+
+use crate::two_bone::{self, Reach};
+
+/// A two-bone IK chain, placed on the **end** bone: the ankle or the wrist.
+///
+/// The joint and root are its parent and grandparent in the skeleton.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct IkChain {
+    /// Entity whose global translation the end of the chain should reach.
+    pub target: Entity,
+    /// Entity the joint is drawn towards — what stops a knee bending backwards.
+    pub pole: Entity,
+    /// Rotates the bend plane about the root-to-target axis, for rigs whose joint does not bend
+    /// straight at the pole.
+    pub pole_angle: f32,
+    pub enabled: bool,
+}
+
+impl IkChain {
+    pub fn new(target: Entity, pole: Entity) -> Self {
+        Self {
+            target,
+            pole,
+            pole_angle: 0.0,
+            enabled: true,
+        }
+    }
+}
+
+/// What the last solve did, for debugging a rig that looks wrong.
+///
+/// [`Reach::Stretched`] every frame means the target is out of the limb's range, which is a
+/// targeting bug and not a solver one; without this it looks identical to IK that does not work.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct IkResult {
+    pub reach: Reach,
+    /// How far the end bone ended up from its target.
+    pub error: f32,
+}
+
+/// Runs the IK.
+///
+/// In [`PostUpdate`] before transform propagation, so the bones the renderer and the skinning see
+/// are the solved ones, and gameplay in `Update` has already placed the targets.
+pub struct IkPlugin;
+
+impl Plugin for IkPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(PostUpdate, solve_chains.before(TransformSystems::Propagate));
+    }
+}
+
+/// Solve every chain, writing local rotations onto the root and joint bones.
+pub fn solve_chains(
+    mut commands: Commands,
+    chains: Query<(Entity, &IkChain)>,
+    parents: Query<&ChildOf>,
+    globals: Query<&GlobalTransform>,
+    mut locals: Query<&mut Transform>,
+) {
+    for (end, chain) in &chains {
+        if !chain.enabled {
+            continue;
+        }
+
+        // Ankle → knee → hip, and one more for the hip's own parent, which is what turns a world
+        // rotation back into the local one the hierarchy stores.
+        let Ok(joint) = parents.get(end).map(ChildOf::parent) else {
+            continue;
+        };
+        let Ok(root) = parents.get(joint).map(ChildOf::parent) else {
+            continue;
+        };
+        let above_root = parents.get(root).map(ChildOf::parent).ok();
+
+        let (Ok(end_global), Ok(joint_global), Ok(root_global)) =
+            (globals.get(end), globals.get(joint), globals.get(root))
+        else {
+            continue;
+        };
+        let (Ok(target), Ok(pole)) = (globals.get(chain.target), globals.get(chain.pole)) else {
+            continue;
+        };
+
+        let root_at = root_global.translation();
+        let joint_at = joint_global.translation();
+        let end_at = end_global.translation();
+
+        // Measured from the rig every frame rather than cached at setup. A cached length is wrong
+        // the moment anything scales the skeleton, and reads as bones that stretch.
+        let upper = root_at.distance(joint_at);
+        let lower = joint_at.distance(end_at);
+        if upper < 1e-6 || lower < 1e-6 {
+            continue;
+        }
+
+        let solved = two_bone::solve(
+            root_at,
+            target.translation(),
+            pole.translation(),
+            upper,
+            lower,
+            chain.pole_angle,
+        );
+
+        // Swing the root bone so the joint lands where the solver put it.
+        let root_world = root_global.rotation();
+        let swing = Quat::from_rotation_arc(
+            (joint_at - root_at).normalize(),
+            (solved.joint - root_at).normalize(),
+        );
+        let root_solved = swing * root_world;
+
+        // The joint has been carried along by that swing, so the direction its own bone now points
+        // is the old one rotated by the same amount. Getting this wrong is the classic two-bone
+        // bug: the lower bone is aimed from a stale pose and the chain misses by exactly the
+        // root's correction.
+        let carried = swing * (end_at - joint_at);
+        let joint_solved = two_bone::aim(
+            swing * joint_global.rotation(),
+            carried,
+            solved.joint,
+            solved.end,
+        );
+
+        // Back into the hierarchy's local space.
+        let above = above_root
+            .and_then(|entity| globals.get(entity).ok())
+            .map(|global| global.rotation())
+            .unwrap_or(Quat::IDENTITY);
+        if let Ok(mut transform) = locals.get_mut(root) {
+            transform.rotation = above.inverse() * root_solved;
+        }
+        if let Ok(mut transform) = locals.get_mut(joint) {
+            transform.rotation = root_solved.inverse() * joint_solved;
+        }
+
+        commands.entity(end).insert(IkResult {
+            reach: solved.reach,
+            error: solved.end.distance(target.translation()),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a hip → knee → ankle chain along `-Y`, each bone `length` long, and a target.
+    fn rig(app: &mut App, length: f32, target_at: Vec3, pole_at: Vec3) -> (Entity, Entity) {
+        let target = app
+            .world_mut()
+            .spawn(Transform::from_translation(target_at))
+            .id();
+        let pole = app
+            .world_mut()
+            .spawn(Transform::from_translation(pole_at))
+            .id();
+
+        let ankle = app
+            .world_mut()
+            .spawn(Transform::from_xyz(0.0, -length, 0.0))
+            .id();
+        let knee = app
+            .world_mut()
+            .spawn(Transform::from_xyz(0.0, -length, 0.0))
+            .add_child(ankle)
+            .id();
+        app.world_mut()
+            .spawn(Transform::from_xyz(0.0, 1.0, 0.0))
+            .add_child(knee);
+
+        app.world_mut()
+            .entity_mut(ankle)
+            .insert(IkChain::new(target, pole));
+        (ankle, target)
+    }
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin, IkPlugin));
+        app
+    }
+
+    /// The whole point, end to end through the hierarchy: the ankle lands on the target.
+    ///
+    /// Worth testing at this level and not just in `two_bone`, because everything that can go wrong
+    /// between a correct solution and a correct *pose* — stale rotations, world-versus-local
+    /// confusion, the parent swing not being carried into the child — lives here and not there.
+    #[test]
+    fn the_end_bone_reaches_its_target() {
+        // The hip sits at y = 1 and each bone is 0.5 long, so every one of these is inside the
+        // limb's one-unit reach. Asserting `Exact` below keeps it that way: the first draft of this
+        // test had a target 1.08 away and the "failure" was the solver correctly reporting that it
+        // could not get there.
+        for target_at in [
+            Vec3::new(0.4, 0.2, 0.3),
+            Vec3::new(-0.5, 0.5, 0.0),
+            Vec3::new(0.0, 0.4, -0.5),
+        ] {
+            let mut app = app();
+            let (ankle, _) = rig(&mut app, 0.5, target_at, Vec3::new(0.0, 0.5, 9.0));
+
+            // Twice: once to propagate the rest pose, once to solve from it.
+            app.update();
+            app.update();
+
+            let result = *app.world().entity(ankle).get::<IkResult>().unwrap();
+            assert_eq!(
+                result.reach,
+                Reach::Exact,
+                "{target_at:?} is not actually reachable, so this tests nothing",
+            );
+
+            let reached = app
+                .world()
+                .entity(ankle)
+                .get::<GlobalTransform>()
+                .unwrap()
+                .translation();
+            assert!(
+                reached.distance(target_at) < 1e-3,
+                "ankle reached {reached:?}, wanted {target_at:?}",
+            );
+        }
+    }
+
+    /// Bones must not stretch to get there — the pose has to stay a pose.
+    #[test]
+    fn the_solved_pose_keeps_the_bone_lengths() {
+        let mut app = app();
+        let (ankle, _) = rig(
+            &mut app,
+            0.5,
+            Vec3::new(0.35, 0.35, 0.2),
+            Vec3::new(0.0, 0.5, 9.0),
+        );
+        app.update();
+        app.update();
+
+        let world = app.world();
+        let knee = world.entity(ankle).get::<ChildOf>().unwrap().parent();
+        let hip = world.entity(knee).get::<ChildOf>().unwrap().parent();
+        let at = |entity: Entity| {
+            world
+                .entity(entity)
+                .get::<GlobalTransform>()
+                .unwrap()
+                .translation()
+        };
+
+        assert!(
+            (at(hip).distance(at(knee)) - 0.5).abs() < 1e-3,
+            "thigh stretched"
+        );
+        assert!(
+            (at(knee).distance(at(ankle)) - 0.5).abs() < 1e-3,
+            "shin stretched"
+        );
+    }
+
+    /// An out-of-range target is reported rather than silently approximated.
+    #[test]
+    fn an_unreachable_target_is_reported() {
+        let mut app = app();
+        let (ankle, _) = rig(
+            &mut app,
+            0.5,
+            Vec3::new(0.0, -9.0, 0.0),
+            Vec3::new(0.0, 0.5, 9.0),
+        );
+        app.update();
+        app.update();
+
+        let result = *app.world().entity(ankle).get::<IkResult>().unwrap();
+        assert_eq!(result.reach, Reach::Stretched);
+        assert!(result.error > 1.0, "error was {}", result.error);
+    }
+
+    /// Disabling a chain leaves the rig's own animation alone.
+    #[test]
+    fn a_disabled_chain_does_not_touch_the_bones() {
+        let mut app = app();
+        let (ankle, _) = rig(
+            &mut app,
+            0.5,
+            Vec3::new(0.4, 0.4, 0.0),
+            Vec3::new(0.0, 0.5, 9.0),
+        );
+        app.world_mut()
+            .entity_mut(ankle)
+            .get_mut::<IkChain>()
+            .unwrap()
+            .enabled = false;
+        app.update();
+        app.update();
+
+        let reached = app
+            .world()
+            .entity(ankle)
+            .get::<GlobalTransform>()
+            .unwrap()
+            .translation();
+        assert!(
+            reached.distance(Vec3::new(0.0, 0.0, 0.0)) < 1e-4,
+            "a disabled chain moved the ankle to {reached:?}",
+        );
+    }
+}
