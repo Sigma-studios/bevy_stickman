@@ -33,11 +33,14 @@ pub struct Humanoid {
 impl Default for Humanoid {
     fn default() -> Self {
         Self {
-            foot_bone: "foot".into(),
-            hand_bone: "hand".into(),
-            torso_bone: "torso".into(),
-            knee_bone: "knee".into(),
-            feet_spacing: 0.16,
+            // Capitalised, because that is what the Blender rig exports. Getting these wrong is
+            // the single most likely way to break a rig, which is why `wire_up_rig` warns by name
+            // rather than failing quietly.
+            foot_bone: "Foot".into(),
+            hand_bone: "Hand".into(),
+            torso_bone: "Torso".into(),
+            knee_bone: "Knee".into(),
+            feet_spacing: 0.2,
         }
     }
 }
@@ -94,6 +97,7 @@ fn wire_up_rig(
     humanoids: Query<&Humanoid>,
     children: Query<&Children>,
     names: Query<&Name>,
+    globals: Query<&GlobalTransform>,
 ) {
     let root = ready.entity;
     let Ok(config) = humanoids.get(root) else {
@@ -118,11 +122,17 @@ fn wire_up_rig(
         return;
     };
 
+    let body = globals
+        .get(root)
+        .copied()
+        .unwrap_or(GlobalTransform::IDENTITY);
+
     for (foot, is_left) in [(foot_left, true), (foot_right, false)] {
         let side = if is_left { 1.0 } else { -1.0 };
 
         // Knees bend forwards, so the pole goes a long way out in front. Far enough that the rig
-        // swinging does not swing the pole past the leg and flip the knee.
+        // swinging does not swing the pole past the leg and flip the knee. Parented, because a pole
+        // is a *direction* relative to the body and has to turn with it.
         let pole = commands
             .spawn((
                 Transform::from_xyz(0.0, 0.0, -50.0),
@@ -130,11 +140,20 @@ fn wire_up_rig(
                 ChildOf(root),
             ))
             .id();
+
+        // The foot target is deliberately **not** parented to the rig, and that is the whole
+        // difference between walking and skating. A parented target rides along with the body, so
+        // it never falls behind, so the gait never sees a foot far enough from its stance to take a
+        // step — measured, the drift sat at exactly 0.354 m against a 0.45 m threshold for an
+        // entire lap. Planting a foot means leaving it in world space while the body walks away.
         let target = commands
             .spawn((
-                Transform::from_xyz(side * config.feet_spacing, 0.0, 0.0),
+                Transform::from_translation(body.transform_point(Vec3::new(
+                    side * config.feet_spacing,
+                    0.0,
+                    0.0,
+                ))),
                 FootTarget { rig: root, is_left },
-                ChildOf(root),
             ))
             .id();
         commands.entity(foot).insert(IkChain::new(target, pole));
@@ -144,6 +163,12 @@ fn wire_up_rig(
         let side = if is_left { 1.0 } else { -1.0 };
 
         // Elbows bend the other way from knees, hence the sign.
+        //
+        // The hand target hangs by the hip, measured off the rig rather than guessed: the model's
+        // rest pose is a T-pose with the hands 0.8 m out at 1.45 m up, and the arm is 0.41 + 0.39
+        // long. A first guess of 0.3 m out at 0.9 m up and 0.3 m forward left both arms sticking
+        // straight out in front like a sleepwalker — reachable, so the IK reported `Exact` and
+        // there was nothing to see but the render.
         let pole = commands
             .spawn((
                 Transform::from_xyz(0.0, 0.0, 50.0),
@@ -152,7 +177,7 @@ fn wire_up_rig(
             ))
             .id();
         let target = commands
-            .spawn((Transform::from_xyz(side * 0.3, 0.9, -0.3), ChildOf(root)))
+            .spawn((Transform::from_xyz(side * 0.26, 0.86, -0.06), ChildOf(root)))
             .id();
         commands.entity(hand).insert(IkChain::new(target, pole));
     }

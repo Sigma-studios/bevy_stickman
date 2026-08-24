@@ -6,9 +6,12 @@
 //!
 //! # The material swap
 //!
-//! glTF hands every mesh a `StandardMaterial`, so the swap happens after the scene loads, matched
-//! on the *material* name from Blender rather than the mesh or node name. That is deliberate: a
-//! character gets re-modelled and its meshes renamed far more often than its material slots do.
+//! glTF hands every mesh a `StandardMaterial`, so the swap happens after the scene loads. It
+//! replaces **every** material on the rig rather than one matched by name. Matching by name is what
+//! the original did — on `"Body"` — and this very model has a second slot that Blender left called
+//! `"Material"`, so one shin kept its lit grey PBR material and rendered as a white leg on a black
+//! silhouette. A stickman has no part that is meant to be lit, so there is nothing for a name match
+//! to protect.
 
 use bevy::asset::embedded_asset;
 use bevy::gltf::GltfMaterialName;
@@ -16,9 +19,6 @@ use bevy::prelude::*;
 use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::world_serialization::WorldInstanceReady;
-
-/// Which Blender material slot gets replaced.
-const BODY_MATERIAL: &str = "Body";
 
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 pub struct StickmanMaterial {}
@@ -30,7 +30,7 @@ impl Material for StickmanMaterial {
         // would make every consumer copy the shader into their own assets folder and keep it in
         // sync. The mesh and the glTF still have to be copied — see the crate docs — but a shader
         // nobody is meant to edit does not.
-        "embedded://bevy_stickman/stickman.wgsl".into()
+        "embedded://bevy_stickman/shaders/stickman.wgsl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -49,9 +49,9 @@ pub struct StickmanMaterialPlugin;
 
 impl Plugin for StickmanMaterialPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "shaders/stickman.wgsl");
+        embedded_asset!(app, "src/", "shaders/stickman.wgsl");
         app.add_plugins(MaterialPlugin::<StickmanMaterial>::default())
-            .add_observer(swap_body_material);
+            .add_observer(swap_materials);
     }
 
     fn finish(&self, app: &mut App) {
@@ -65,7 +65,7 @@ impl Plugin for StickmanMaterialPlugin {
     }
 }
 
-fn swap_body_material(
+fn swap_materials(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
     stickmen: Query<&Stickman>,
@@ -77,10 +77,9 @@ fn swap_body_material(
         return;
     }
     for descendant in children.iter_descendants(ready.entity) {
-        let Ok(name) = material_names.get(descendant) else {
-            continue;
-        };
-        if name.0.as_str() != BODY_MATERIAL {
+        // Presence of a glTF material name is the test for "this is a mesh from the model", which
+        // is what stops this stripping a material off something else parented to the rig.
+        if material_names.get(descendant).is_err() {
             continue;
         }
         commands

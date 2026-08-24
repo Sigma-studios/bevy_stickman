@@ -16,6 +16,13 @@
 
 use bevy::prelude::*;
 
+/// Set `STICKMAN_IK_DEBUG` to have every solve logged.
+///
+/// Read once rather than per limb per frame — `std::env::var` allocates, and this sits in the
+/// innermost loop of the rig.
+static IK_DEBUG: std::sync::LazyLock<bool> =
+    std::sync::LazyLock::new(|| std::env::var("STICKMAN_IK_DEBUG").is_ok());
+
 use crate::two_bone::{self, Reach};
 
 /// A two-bone IK chain, placed on the **end** bone: the ankle or the wrist.
@@ -152,6 +159,14 @@ pub fn solve_chains(
             transform.rotation = root_solved.inverse() * joint_solved;
         }
 
+        if *IK_DEBUG {
+            info!(
+                "chain end={end} upper={upper:.3} lower={lower:.3} target={:?} reach={:?} err={:.3}",
+                target.translation(),
+                solved.reach,
+                solved.end.distance(target.translation()),
+            );
+        }
         commands.entity(end).insert(IkResult {
             reach: solved.reach,
             error: solved.end.distance(target.translation()),

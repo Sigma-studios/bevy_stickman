@@ -6,12 +6,14 @@
 //! two-bone chain, which has a closed form, and the crate that used to provide it is abandoned
 //! behind an unpinned git dependency.
 
+pub mod gait;
 pub mod ik;
 pub mod material;
 pub mod rig;
 pub mod two_bone;
 
 pub mod prelude {
+    pub use crate::gait::{Gait, GaitPlugin, GaitVelocity};
     pub use crate::ik::{IkChain, IkPlugin, IkResult};
     pub use crate::material::{Stickman, StickmanMaterial, StickmanMaterialPlugin};
     pub use crate::rig::{FootBones, HandBones, Humanoid, RigPlugin, RigReady, find_bone};
