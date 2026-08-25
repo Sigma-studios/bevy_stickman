@@ -11,6 +11,7 @@ pub mod ik;
 pub mod material;
 pub mod rig;
 pub mod two_bone;
+pub mod view;
 
 pub mod prelude {
     pub use crate::gait::{Gait, GaitPlugin, GaitVelocity, Stepping, lean, stride, swing};
@@ -20,4 +21,5 @@ pub mod prelude {
         FootBones, FootTarget, HandBones, Humanoid, Legs, RigPlugin, RigReady, TorsoBone, find_bone,
     };
     pub use crate::two_bone::{self, Reach, Solution};
+    pub use crate::view::StickmanViewPlugin;
 }
