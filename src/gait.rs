@@ -73,6 +73,14 @@ pub struct Gait {
     pub lead: f32,
     /// How far down to look for the ground from hip height.
     pub ground_reach: f32,
+    /// What counts as ground.
+    ///
+    /// **A rig parented to a character controller needs this.** The ray already skips the rig root,
+    /// but the body a game hangs a rig off is the rig's *parent* — a capsule, right where the feet
+    /// are looking — so with everything on one layer each foot lands on top of its own owner's
+    /// collider and the character walks along at hip height. Put the room on its own layer and name
+    /// it here.
+    pub ground_layers: LayerMask,
     /// How far the torso tips into a walk, in radians at [`Gait::lean_speed`] and above.
     ///
     /// Small, and worth having anyway: the feet and the body are driven by completely separate
@@ -104,6 +112,7 @@ impl Default for Gait {
             stance_width: 0.25,
             lead: 0.13,
             ground_reach: 2.0,
+            ground_layers: LayerMask::ALL,
             lean_forward: 10_f32.to_radians(),
             lean_across: 5_f32.to_radians(),
             lean_speed: 2.5,
@@ -307,7 +316,7 @@ fn start_steps(
 /// character is about to fall off anyway.
 fn drop_to_ground(spatial: &SpatialQuery, at: Vec3, gait: &Gait, rig: Entity) -> Vec3 {
     let from = at + Vec3::Y * gait.ground_reach * 0.5;
-    let filter = SpatialQueryFilter::default().with_excluded_entities([rig]);
+    let filter = SpatialQueryFilter::from_mask(gait.ground_layers).with_excluded_entities([rig]);
     spatial
         .cast_ray(from, Dir3::NEG_Y, gait.ground_reach, true, &filter)
         .map(|hit| from + Vec3::NEG_Y * hit.distance)
