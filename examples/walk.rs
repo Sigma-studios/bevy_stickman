@@ -37,16 +37,6 @@ const CIRCLE: f32 = 3.0;
 /// And how fast, in metres per second. A brisk walk.
 const SPEED: f32 = 1.6;
 
-/// How far the body sits below where its own rest pose would put it.
-///
-/// **Not a fudge factor — it is what standing looks like.** This model's rest pose has the legs dead
-/// straight and splayed from a single hip point out to feet 0.357 m apart, so it is already at full
-/// extension: the only positions the foot can reach are on a sphere of exactly one leg length, and
-/// every stride is inside it. Lowering the body bends the knees and gives the stride somewhere to
-/// come from, exactly as a real walk cycle does. Measured on this rig at 1.6 m/s, no drop at all
-/// left 41% of leg solves out of range; 0.1 m leaves none.
-const HIP_DROP: f32 = 0.1;
-
 /// Read a float from the environment, so a sweep is a shell loop and not a recompile.
 fn tuned(name: &str, default: f32) -> f32 {
     std::env::var(name)

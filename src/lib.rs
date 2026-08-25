@@ -18,7 +18,8 @@ pub mod prelude {
     pub use crate::ik::{IkChain, IkPlugin, IkResult};
     pub use crate::material::{Stickman, StickmanMaterial, StickmanMaterialPlugin};
     pub use crate::rig::{
-        FootBones, FootTarget, HandBones, Humanoid, Legs, RigPlugin, RigReady, TorsoBone, find_bone,
+        FootBones, FootTarget, HIP_DROP, HandBones, Humanoid, Legs, RigPlugin, RigReady, TorsoBone,
+        find_bone,
     };
     pub use crate::two_bone::{self, Reach, Solution};
     pub use crate::view::StickmanViewPlugin;

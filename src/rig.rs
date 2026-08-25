@@ -17,6 +17,17 @@ use bevy::world_serialization::WorldInstanceReady;
 
 use crate::ik::IkChain;
 
+/// How far below its own rest pose the shipped model's root has to sit, in metres.
+///
+/// A property of the model rather than a tuning knob, which is why it lives here instead of being
+/// redeclared by everything that spawns one. Its rest pose has the legs dead straight and splayed
+/// from a single hip point out to feet 0.357 m apart — already at full extension — so with the root
+/// at floor level the only place a foot can reach is directly beneath the hip. Measured at 1.6 m/s,
+/// no drop at all left 41% of leg solves out of range; this leaves none.
+///
+/// Owners apply it themselves, because only the owner knows where its floor is.
+pub const HIP_DROP: f32 = 0.1;
+
 /// Ask for a humanoid rig to be wired up when its scene finishes loading.
 ///
 /// Bone names are the glTF's, without the `.L`/`.R` suffix — both sides are found from one name.
