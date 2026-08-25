@@ -4,9 +4,10 @@
 //! `stickman_test`, kept because it reads well and costs almost nothing:
 //!
 //! 1. Each foot has a **stance** — where it would stand if the body stopped right now.
-//! 2. A foot that has drifted further than [`Gait::step_length`] from its stance takes a step.
+//! 2. A foot that has drifted a [`stride`] from its stance takes a step.
 //! 3. **Only one foot steps at a time**, so the body always has something under it.
 //! 4. A step interpolates to the new spot and arcs through a sine, so the foot lifts.
+//! 5. It aims at the [`touchdown`] point rather than the stance, because the stance is moving.
 //!
 //! # Why this is not a walk cycle
 //!
@@ -15,6 +16,21 @@
 //! ground that is not flat — none of which a canned cycle gives without a blend tree per case. It
 //! is also what makes the character look like it is *reacting* to being pushed around, which matters
 //! in a game where players shove each other.
+//!
+//! # What "correct at any speed" costs
+//!
+//! Rules 1–4 alone are not. With a fixed stride and a fixed swing rate, a character ambling takes
+//! the same lunging steps as one marching, and one moving faster than its legs swing simply leaves
+//! its feet behind and drags them. Measured across 0.4 to 5 m/s on this rig, that was 12% of leg
+//! solves out of range at the slow end and 45% at the fast one, with five metres of skating in
+//! twenty-three. Both ends are fixed by letting the speed set the numbers — [`stride`] and
+//! [`swing`] — rather than by picking a stride that suits one speed.
+//!
+//! Everything the walk is judged on is measurable, and the tuning here came from measuring rather
+//! than from watching: `cargo run --example walk` with `WALK_STATS=n` prints the fraction of leg
+//! solves that could not reach, how far planted feet slid, and how much of the time both feet were
+//! down. A gait bug that is obvious in those numbers can be invisible on screen — see [`crate::ik`]
+//! for the one that cost the most.
 
 use avian3d::prelude::*;
 use bevy::prelude::*;
@@ -26,19 +42,27 @@ use bevy::prelude::*;
 static GAIT_DEBUG: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("STICKMAN_GAIT_DEBUG").is_ok());
 
-use crate::rig::{FootTarget, RigReady};
+use crate::rig::{FootTarget, Legs, RigReady, TorsoBone};
 
 /// How a rig walks. Goes on the rig root, alongside [`Humanoid`](crate::rig::Humanoid).
 #[derive(Component, Clone, Copy, Debug)]
 pub struct Gait {
-    /// How far a foot may drift from its stance before it steps, in metres.
+    /// The longest stride this rig should ever take, in metres.
     ///
-    /// Doubles as the stride length, since a foot steps to where the stance *is* — the faster the
-    /// body moves, the further past this the stance has already travelled by touchdown.
+    /// A cap, not a target: see [`stride`]. What a foot actually waits for is the shorter of this
+    /// and what [`Gait::step_time`] asks for at the current speed.
     pub step_length: f32,
+    /// Roughly how long a foot stays planted, in seconds. This is what sets the cadence.
+    ///
+    /// **The stride has to follow the speed.** With a fixed trigger distance the character takes
+    /// the same enormous stride whatever it is doing: measured, ambling at 0.4 m/s produced a
+    /// 0.69 m stride held for over a second at a time, and 12% of leg solves out of range at the
+    /// ends of it, because a stride sized for a brisk walk is a lunge at a crawl.
+    pub step_time: f32,
     /// How high the foot arcs mid-step.
     pub step_height: f32,
-    /// Steps per second, roughly. A step takes `1.0 / step_speed` seconds.
+    /// The *slowest* a foot may swing, in steps per second — a step takes `1.0 / step_speed`
+    /// seconds. A body outrunning its own legs swings them faster; see [`swing`].
     pub step_speed: f32,
     /// Half the distance between the feet, in metres.
     pub stance_width: f32,
@@ -49,21 +73,40 @@ pub struct Gait {
     pub lead: f32,
     /// How far down to look for the ground from hip height.
     pub ground_reach: f32,
+    /// How far the torso tips into a walk, in radians at [`Gait::lean_speed`] and above.
+    ///
+    /// Small, and worth having anyway: the feet and the body are driven by completely separate
+    /// things here, so without it the character's upper half is rigid while its legs work, which is
+    /// the tell that an animation is procedural.
+    pub lean_forward: f32,
+    /// The same, sideways, for a character strafing or being shoved. Less than
+    /// [`Gait::lean_forward`], because a person leaning sideways is off balance and a person
+    /// leaning forwards is walking.
+    pub lean_across: f32,
+    /// The speed at which the lean reaches its full angle, in metres per second.
+    pub lean_speed: f32,
 }
 
 impl Default for Gait {
     fn default() -> Self {
         Self {
             // Sized against the rig, not picked for looks. The model's leg is 0.595 + 0.447 =
-            // 1.042 long with the hip about a metre up, so a foot much past 0.3 m from under the
-            // hip cannot be reached: at 0.45 the solver reported `Stretched` for most of every
-            // stride and the character walked with its legs in a splayed V.
-            step_length: 0.30,
+            // 1.042 long with the hip 0.9 up, which leaves about half a metre of floor in front of
+            // and behind it within reach — so half a metre is what the longest stride may be.
+            // `Legs::reachable` is the backstop for rigs where it is not.
+            step_length: 0.55,
+            step_time: 0.35,
             step_height: 0.14,
-            step_speed: 3.2,
-            stance_width: 0.18,
+            step_speed: 5.0,
+            // Narrower than the rig's own 0.357 m rest spacing, and that costs reach: a leg
+            // pulled inwards has to bend. Measured against this model, 0.30 left 2.6% of solves
+            // out of range and 0.25 left 0.1%.
+            stance_width: 0.25,
             lead: 0.13,
             ground_reach: 2.0,
+            lean_forward: 10_f32.to_radians(),
+            lean_across: 5_f32.to_radians(),
+            lean_speed: 2.5,
         }
     }
 }
@@ -75,6 +118,9 @@ pub struct Stepping {
     to: Vec3,
     /// 0 at lift-off, 1 at touchdown.
     progress: f32,
+    /// Fixed when the step starts rather than read each frame: a character that stops mid-step
+    /// should finish putting its foot down, not slow the foot to a halt in the air.
+    speed: f32,
 }
 
 /// Where the body is going, in world space. Set this from your character controller.
@@ -90,7 +136,7 @@ impl Plugin for GaitPlugin {
     fn build(&self, app: &mut App) {
         // Before the IK, which runs in `PostUpdate`: targets move, then the legs follow them in the
         // same frame. The other order costs a frame of lag on every step.
-        app.add_systems(Update, (start_steps, advance_steps).chain());
+        app.add_systems(Update, ((start_steps, advance_steps).chain(), lean_torso));
     }
 }
 
@@ -105,6 +151,41 @@ pub fn stance(body: Vec3, facing: Quat, velocity: Vec3, is_left: bool, gait: &Ga
     body + across + travel
 }
 
+/// Where to actually aim a step, as opposed to where the stance is when it starts.
+///
+/// **A step aimed at the stance always lands behind it.** The stance travels with the body, so over
+/// the [`Gait::step_speed`] it takes to swing, it moves on by another `velocity / step_speed` —
+/// measured on the walking example, a foot aimed at its stance touched down 0.23 m short of it, and
+/// then had only the remaining 0.37 m of [`Gait::step_length`] to drift through before it was due to
+/// step again. The gait ran at a frantic five steps a second and no amount of tuning the other
+/// numbers moved it, because the loss was being reintroduced on every step.
+///
+/// Leading the aim by the flight time is what a person does throwing to someone walking.
+pub fn touchdown(stance: Vec3, velocity: Vec3, swing: f32) -> Vec3 {
+    stance + Vec3::new(velocity.x, 0.0, velocity.z) / swing.max(1e-3)
+}
+
+/// How far a foot should drift before stepping, at this speed.
+///
+/// Proportional to speed, so the cadence stays put and the stride shrinks as the character slows —
+/// which is what a person does — with a floor so that standing still does not ask for a stride of
+/// zero and step continuously, and [`Gait::step_length`] as the ceiling the legs can actually
+/// reach.
+pub fn stride(speed: f32, gait: &Gait) -> f32 {
+    (speed * gait.step_time).clamp(gait.step_length * 0.2, gait.step_length)
+}
+
+/// How fast to swing a foot, in steps per second.
+///
+/// At least [`Gait::step_speed`], and faster when the body is outrunning it: a foot has to cross a
+/// whole stride while the stance runs half a stride away, or it lands short and is immediately due
+/// to step again. Measured, a body driven at twice its gait's comfortable speed spent 45% of its
+/// solves with a leg stretched straight and skated five metres in twenty-three.
+pub fn swing(speed: f32, gait: &Gait) -> f32 {
+    let stride = stride(speed, gait);
+    gait.step_speed.max(2.0 * speed / stride.max(1e-3))
+}
+
 /// Should this foot pick itself up?
 ///
 /// Split out because "one foot at a time" is the rule that makes the whole thing look like walking
@@ -113,19 +194,63 @@ pub fn wants_to_step(
     foot: Vec3,
     stance: Vec3,
     another_foot_is_stepping: bool,
-    gait: &Gait,
+    trigger: f32,
 ) -> bool {
-    !another_foot_is_stepping && foot.distance(stance) > gait.step_length
+    !another_foot_is_stepping && foot.distance(stance) > trigger
+}
+
+/// How far to tip the torso, given where the body is going in its own frame of reference.
+///
+/// Pure, and separate from the system, because "which way does a walking body lean" is a question
+/// about a direction and a couple of angles and should not need a scene to answer.
+pub fn lean(local_velocity: Vec3, gait: &Gait) -> Quat {
+    let at = (local_velocity / gait.lean_speed.max(1e-3)).clamp(-Vec3::ONE, Vec3::ONE);
+    // Forward is `-Z`, so walking forwards is a negative rotation about `X`, which tips the top of
+    // the torso the way the body is going.
+    Quat::from_euler(
+        EulerRot::XYZ,
+        at.z * gait.lean_forward,
+        0.0,
+        -at.x * gait.lean_across,
+    )
+}
+
+/// Tip the torso into the walk.
+///
+/// In `Update`, so the lean is propagated before the IK solves in `PostUpdate` — on this rig the
+/// torso carries the arms, and solving them from an un-leaned shoulder leaves the hands a frame
+/// behind the body.
+fn lean_torso(
+    rigs: Query<(&GlobalTransform, &Gait, &TorsoBone, Option<&GaitVelocity>), With<RigReady>>,
+    mut locals: Query<&mut Transform>,
+) {
+    for (body, gait, torso, velocity) in &rigs {
+        let velocity = velocity.copied().unwrap_or_default().0;
+        let local = body.rotation().inverse() * velocity;
+        let Ok(mut transform) = locals.get_mut(torso.entity) else {
+            continue;
+        };
+        transform.rotation = torso.rest * lean(local, gait);
+    }
 }
 
 fn start_steps(
     mut commands: Commands,
-    rigs: Query<(Entity, &GlobalTransform, &Gait, Option<&GaitVelocity>), With<RigReady>>,
+    rigs: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &Gait,
+            Option<&GaitVelocity>,
+            Option<&Legs>,
+        ),
+        With<RigReady>,
+    >,
     targets: Query<(Entity, &FootTarget, &GlobalTransform)>,
     stepping: Query<&Stepping>,
     spatial: SpatialQuery,
 ) {
-    for (rig, body, gait, velocity) in &rigs {
+    for (rig, body, gait, velocity, legs) in &rigs {
         let velocity = velocity.copied().unwrap_or_default().0;
         let mine: Vec<(Entity, &FootTarget, &GlobalTransform)> = targets
             .iter()
@@ -133,10 +258,22 @@ fn start_steps(
             .collect();
         let busy = mine.iter().any(|(entity, _, _)| stepping.contains(*entity));
 
+        let speed = Vec3::new(velocity.x, 0.0, velocity.z).length();
+        let swing = swing(speed, gait);
+
         for (entity, foot, at) in &mine {
             let (_, facing, translation) = body.to_scale_rotation_translation();
-            let wanted = stance(translation, facing, velocity, foot.is_left, gait);
-            let wanted = drop_to_ground(&spatial, wanted, gait, rig);
+            // Two different questions, and they want two different points: a foot steps when it
+            // has drifted too far from where it *should be standing now*, and it steps to where
+            // that spot will have got to by the time the foot arrives.
+            let here = stance(translation, facing, velocity, foot.is_left, gait);
+            let ground = |point| {
+                let point = drop_to_ground(&spatial, point, gait, rig);
+                // Last, and after the ground: a target the leg cannot reach is not a target, it is
+                // a straight leg. See [`Legs::reachable`].
+                legs.map_or(point, |legs| legs.reachable(body, point))
+            };
+            let wanted = ground(here);
 
             if *GAIT_DEBUG {
                 info!(
@@ -145,16 +282,17 @@ fn start_steps(
                     at.translation(),
                     wanted,
                     at.translation().distance(wanted),
-                    gait.step_length,
+                    stride(speed, gait),
                 );
             }
-            if !wants_to_step(at.translation(), wanted, busy, gait) {
+            if !wants_to_step(at.translation(), wanted, busy, stride(speed, gait)) {
                 continue;
             }
             commands.entity(*entity).insert(Stepping {
                 from: at.translation(),
-                to: wanted,
+                to: ground(touchdown(here, velocity, swing)),
                 progress: 0.0,
+                speed: swing,
             });
             // One per frame per rig: the next foot's turn comes once this step lands.
             break;
@@ -189,7 +327,7 @@ fn advance_steps(
             continue;
         };
 
-        step.progress += time.delta_secs() * gait.step_speed;
+        step.progress += time.delta_secs() * step.speed;
         let along = step.progress.clamp(0.0, 1.0);
 
         // Ease in and out, so the foot does not start and stop dead.
@@ -284,19 +422,91 @@ mod tests {
     #[test]
     fn a_foot_waits_for_the_other_to_land() {
         let gait = Gait::default();
-        let far = Vec3::new(gait.step_length * 3.0, 0.0, 0.0);
+        let trigger = stride(1.6, &gait);
+        let far = Vec3::new(trigger * 3.0, 0.0, 0.0);
 
         assert!(
-            wants_to_step(Vec3::ZERO, far, false, &gait),
+            wants_to_step(Vec3::ZERO, far, false, trigger),
             "a foot well past its stance should step",
         );
         assert!(
-            !wants_to_step(Vec3::ZERO, far, true, &gait),
+            !wants_to_step(Vec3::ZERO, far, true, trigger),
             "a foot stepped while the other was already in the air",
         );
         assert!(
-            !wants_to_step(Vec3::ZERO, Vec3::new(0.01, 0.0, 0.0), false, &gait),
+            !wants_to_step(Vec3::ZERO, Vec3::new(0.01, 0.0, 0.0), false, trigger),
             "a foot stepped when it had barely moved",
         );
+    }
+
+    /// Walking forwards tips the torso forwards, and standing still does not tip it at all.
+    #[test]
+    fn the_torso_leans_the_way_it_is_going() {
+        let gait = Gait::default();
+        assert_eq!(lean(Vec3::ZERO, &gait), Quat::IDENTITY);
+
+        // Forward is `-Z`. The top of the torso should end up further forward than it started.
+        let up = Vec3::Y;
+        let forwards = lean(Vec3::new(0.0, 0.0, -gait.lean_speed), &gait) * up;
+        assert!(
+            forwards.z < -0.1,
+            "walking forwards leaned the torso to {forwards:?}",
+        );
+        let backwards = lean(Vec3::new(0.0, 0.0, gait.lean_speed), &gait) * up;
+        assert!(
+            backwards.z > 0.1,
+            "backing up leaned the torso the wrong way"
+        );
+
+        // And it saturates rather than folding a sprinting character in half.
+        let fast = lean(Vec3::new(0.0, 0.0, -50.0), &gait) * up;
+        assert!(
+            (fast.z - forwards.z).abs() < 1e-5,
+            "the lean kept growing past `lean_speed`: {fast:?} against {forwards:?}",
+        );
+    }
+
+    /// A slow walk takes small steps and a brisk one takes long ones, and neither takes a stride
+    /// longer than the legs can reach.
+    #[test]
+    fn the_stride_follows_the_speed() {
+        let gait = Gait::default();
+        let (slow, brisk, sprint) = (stride(0.4, &gait), stride(1.6, &gait), stride(6.0, &gait));
+
+        assert!(
+            slow < brisk,
+            "an amble strode as far as a brisk walk: {slow} vs {brisk}",
+        );
+        assert!(
+            slow > 0.0,
+            "a slow walk asked for a stride of nothing and would step every frame",
+        );
+        assert_eq!(
+            sprint, gait.step_length,
+            "a sprint asked for a stride past what the legs can reach",
+        );
+    }
+
+    /// Outrun the gait and the feet swing faster, rather than the legs stretching after them.
+    #[test]
+    fn the_swing_keeps_up_with_the_body() {
+        let gait = Gait::default();
+        assert_eq!(
+            swing(0.0, &gait),
+            gait.step_speed,
+            "standing still should swing at the resting rate",
+        );
+
+        // A stride has to be crossed before the stance has run half of one further away.
+        for speed in [1.6, 3.2, 6.0, 12.0] {
+            let flight = 1.0 / swing(speed, &gait);
+            assert!(
+                speed * flight <= stride(speed, &gait) * 0.51,
+                "at {speed} m/s the stance outran the foot: it moved {:.3} m during a {flight:.3} s \
+                 swing across a {:.3} m stride",
+                speed * flight,
+                stride(speed, &gait),
+            );
+        }
     }
 }

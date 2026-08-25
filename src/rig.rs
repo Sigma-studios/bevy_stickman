@@ -25,7 +25,6 @@ pub struct Humanoid {
     pub foot_bone: String,
     pub hand_bone: String,
     pub torso_bone: String,
-    pub knee_bone: String,
     /// Half the distance between the feet at rest, in metres.
     pub feet_spacing: f32,
 }
@@ -39,8 +38,10 @@ impl Default for Humanoid {
             foot_bone: "Foot".into(),
             hand_bone: "Hand".into(),
             torso_bone: "Torso".into(),
-            knee_bone: "Knee".into(),
-            feet_spacing: 0.2,
+            // The rig's own rest spacing, measured: its feet sit 0.357 m apart. Anything much
+            // narrower is a crouch, because pulling a straight splayed leg inwards is the only way
+            // to shorten it. See [`Gait::stance_width`](crate::gait::Gait::stance_width).
+            feet_spacing: 0.25,
         }
     }
 }
@@ -63,6 +64,14 @@ pub struct HandBones {
     pub right: Entity,
 }
 
+/// The torso bone and the rotation the model was authored with, so a lean can be applied on top of
+/// the rest pose rather than replacing it.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct TorsoBone {
+    pub entity: Entity,
+    pub rest: Quat,
+}
+
 /// The foot bones and the targets driving them.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct FootBones {
@@ -78,6 +87,64 @@ pub struct FootTarget {
     pub is_left: bool,
 }
 
+/// How far a leg can reach, measured off the rig rather than guessed at.
+///
+/// **This model's rest pose has the legs dead straight**, splayed from a single hip point at the
+/// centreline out to the feet 0.357 m apart — so the rest pose is already at *full* extension and
+/// every reachable foot position is inside a sphere of radius [`Legs::reach`] around that one point.
+/// Measured rather than configured because the numbers that matter here — where the hip is, how
+/// long the leg is — are facts about the glTF, and every one of them that was guessed instead was
+/// wrong: a guessed 0.2 m hip spacing against a real 0.0, and a guessed stance that put half of
+/// every stride outside the leg's range.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Legs {
+    /// Where the hip joint sits, in the rig root's local space.
+    pub hip: Vec3,
+    /// Thigh plus shin, in metres. Nothing beyond this is reachable at any pose.
+    pub reach: f32,
+}
+
+impl Legs {
+    /// The nearest point to `target` this leg can actually reach, given the rig root.
+    ///
+    /// Pulled in **horizontally**, keeping the height: a foot target that is too far away is too
+    /// far *along the ground*, and shortening the ground distance keeps the foot on the floor where
+    /// a straight pull towards the hip would lift it into the air.
+    ///
+    /// Without this, a body moving faster than its own gait can step just puts the target out of
+    /// range and the leg poses straight — which reads as a stiff walk rather than as the bug it is.
+    /// With it, an over-driven character's feet skid, which is both visible and what really happens
+    /// to someone on a too-fast treadmill.
+    pub fn reachable(&self, body: &GlobalTransform, target: Vec3) -> Vec3 {
+        // A hair inside, because a leg at exactly full extension is a straight leg and reads as a
+        // limp: the knee has no bend direction left to be drawn to the pole.
+        let limit = self.reach * 0.98;
+        let hip = body.transform_point(self.hip);
+        let drop = hip.y - target.y;
+        let flat = Vec3::new(target.x - hip.x, 0.0, target.z - hip.z);
+        // Nothing at this height is reachable at all — the floor fell away. Put the foot as far
+        // down as the leg goes and let it dangle.
+        let Some(room) = (limit * limit - drop * drop).try_sqrt() else {
+            return hip - Vec3::Y * limit;
+        };
+        if flat.length() <= room {
+            return target;
+        }
+        target - flat.normalize() * (flat.length() - room)
+    }
+}
+
+/// `sqrt` that says so when there is no answer.
+trait TrySqrt {
+    fn try_sqrt(self) -> Option<f32>;
+}
+
+impl TrySqrt for f32 {
+    fn try_sqrt(self) -> Option<f32> {
+        (self > 0.0).then(|| self.sqrt())
+    }
+}
+
 /// Marks a pole target, which is only ever moved by whatever drives the rig.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct PoleTarget;
@@ -86,7 +153,9 @@ pub struct RigPlugin;
 
 impl Plugin for RigPlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(wire_up_rig);
+        app.add_observer(wire_up_rig)
+            // Not in the observer: see [`measure_legs`].
+            .add_systems(Update, measure_legs);
     }
 }
 
@@ -98,6 +167,7 @@ fn wire_up_rig(
     children: Query<&Children>,
     names: Query<&Name>,
     globals: Query<&GlobalTransform>,
+    locals: Query<&Transform>,
 ) {
     let root = ready.entity;
     let Ok(config) = humanoids.get(root) else {
@@ -168,7 +238,9 @@ fn wire_up_rig(
         // rest pose is a T-pose with the hands 0.8 m out at 1.45 m up, and the arm is 0.41 + 0.39
         // long. A first guess of 0.3 m out at 0.9 m up and 0.3 m forward left both arms sticking
         // straight out in front like a sleepwalker — reachable, so the IK reported `Exact` and
-        // there was nothing to see but the render.
+        // there was nothing to see but the render. The second, at 0.86 up, left the hand only
+        // 0.49 m below a shoulder on a 0.805 m arm, so the elbow folded and the forearm jutted
+        // forwards. An arm hangs when the hand is about an arm's length below the shoulder.
         let pole = commands
             .spawn((
                 Transform::from_xyz(0.0, 0.0, 50.0),
@@ -177,9 +249,22 @@ fn wire_up_rig(
             ))
             .id();
         let target = commands
-            .spawn((Transform::from_xyz(side * 0.26, 0.86, -0.06), ChildOf(root)))
+            .spawn((Transform::from_xyz(side * 0.22, 0.62, 0.0), ChildOf(root)))
             .id();
         commands.entity(hand).insert(IkChain::new(target, pole));
+    }
+
+    // Optional: a rig with no torso just does not lean. Everything else still works, so this
+    // warns and carries on rather than refusing to wire the rig up at all.
+    match find(config.torso_bone.clone()) {
+        Some(entity) => {
+            let rest = locals
+                .get(entity)
+                .map(|local| local.rotation)
+                .unwrap_or_default();
+            commands.entity(root).insert(TorsoBone { entity, rest });
+        }
+        None => warn!("stickman rig {root}: no torso bone, it will not lean into its walk"),
     }
 
     commands.entity(root).insert((
@@ -193,6 +278,45 @@ fn wire_up_rig(
             right: foot_right,
         },
     ));
+}
+
+/// Read the thigh and shin lengths and the hip's position off the loaded skeleton, once.
+///
+/// **A frame later than `wire_up_rig`, and that is not an accident.** Inside the scene-ready
+/// observer the bone entities exist but their `GlobalTransform`s have not been propagated yet, so
+/// every bone reads as the origin — measured, that gave a leg 0 m long and a hip at the world
+/// origin, which the gait then dutifully clamped every foot target to, three metres from the body.
+/// The bug looked like a broken clamp and was a stale transform.
+fn measure_legs(
+    mut commands: Commands,
+    rigs: Query<(Entity, &Humanoid, &FootBones, &GlobalTransform), (With<RigReady>, Without<Legs>)>,
+    parents: Query<&ChildOf>,
+    globals: Query<&GlobalTransform>,
+) {
+    for (root, config, feet, body) in &rigs {
+        let measure = || {
+            let foot = feet.left;
+            let knee = parents.get(foot).map(ChildOf::parent).ok()?;
+            let hip = parents.get(knee).map(ChildOf::parent).ok()?;
+            let at = |entity: Entity| globals.get(entity).ok().map(|g| g.translation());
+            let (foot, knee, hip) = (at(foot)?, at(knee)?, at(hip)?);
+            Some(Legs {
+                hip: body.affine().inverse().transform_point3(hip),
+                reach: hip.distance(knee) + knee.distance(foot),
+            })
+        };
+        match measure() {
+            // A leg of no length means the skeleton is not the shape this expects; clamping
+            // against it would pin every foot to one point, so leave the gait unclamped instead.
+            Some(legs) if legs.reach > 1e-3 => {
+                commands.entity(root).insert(legs);
+            }
+            _ => warn!(
+                "stickman rig {root}: no knee and hip above {:?}.L, feet will not be reach-limited",
+                config.foot_bone,
+            ),
+        }
+    }
 }
 
 /// Depth-first search for a bone by name.
