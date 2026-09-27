@@ -20,8 +20,21 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::shader::ShaderRef;
 use bevy::world_serialization::WorldInstanceReady;
 
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
-pub struct StickmanMaterial {}
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
+pub struct StickmanMaterial {
+    /// The one colour the whole figure is drawn in. Black unless a rig asks otherwise with
+    /// [`StickmanColor`].
+    #[uniform(0)]
+    pub color: LinearRgba,
+}
+
+impl Default for StickmanMaterial {
+    fn default() -> Self {
+        Self {
+            color: LinearRgba::BLACK,
+        }
+    }
+}
 
 impl Material for StickmanMaterial {
     fn fragment_shader() -> ShaderRef {
@@ -42,6 +55,17 @@ impl Material for StickmanMaterial {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Stickman;
 
+/// Draw this rig in a colour of its own instead of the shared black. Change it at any time.
+///
+/// A silhouette is still a silhouette in red: flat and unlit, one colour head to toe. What it buys
+/// is telling two sides apart, which black cannot.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct StickmanColor(pub Color);
+
+/// The material a coloured rig was given, so a change of colour can find it.
+#[derive(Component, Clone, Debug)]
+struct OwnMaterial(Handle<StickmanMaterial>);
+
 #[derive(Resource)]
 struct StickmanMaterialHandle(Handle<StickmanMaterial>);
 
@@ -51,7 +75,8 @@ impl Plugin for StickmanMaterialPlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "src/", "shaders/stickman.wgsl");
         app.add_plugins(MaterialPlugin::<StickmanMaterial>::default())
-            .add_observer(swap_materials);
+            .add_observer(swap_materials)
+            .add_systems(Update, recolor);
     }
 
     fn finish(&self, app: &mut App) {
@@ -60,7 +85,7 @@ impl Plugin for StickmanMaterialPlugin {
         let handle = app
             .world_mut()
             .resource_mut::<Assets<StickmanMaterial>>()
-            .add(StickmanMaterial {});
+            .add(StickmanMaterial::default());
         app.insert_resource(StickmanMaterialHandle(handle));
     }
 }
@@ -68,14 +93,25 @@ impl Plugin for StickmanMaterialPlugin {
 fn swap_materials(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
-    stickmen: Query<&Stickman>,
+    stickmen: Query<Option<&StickmanColor>, With<Stickman>>,
     children: Query<&Children>,
     material_names: Query<&GltfMaterialName>,
     handle: Res<StickmanMaterialHandle>,
+    mut materials: ResMut<Assets<StickmanMaterial>>,
 ) {
-    if !stickmen.contains(ready.entity) {
+    let Ok(color) = stickmen.get(ready.entity) else {
         return;
-    }
+    };
+    let handle = match color {
+        Some(color) => {
+            let own = materials.add(StickmanMaterial {
+                color: color.0.into(),
+            });
+            commands.entity(ready.entity).insert(OwnMaterial(own.clone()));
+            own
+        }
+        None => handle.0.clone(),
+    };
     for descendant in children.iter_descendants(ready.entity) {
         // Presence of a glTF material name is the test for "this is a mesh from the model", which
         // is what stops this stripping a material off something else parented to the rig.
@@ -85,6 +121,18 @@ fn swap_materials(
         commands
             .entity(descendant)
             .remove::<MeshMaterial3d<StandardMaterial>>()
-            .insert(MeshMaterial3d(handle.0.clone()));
+            .insert(MeshMaterial3d(handle.clone()));
+    }
+}
+
+/// Follow a rig's [`StickmanColor`] after its scene has loaded.
+fn recolor(
+    rigs: Query<(&StickmanColor, &OwnMaterial), Changed<StickmanColor>>,
+    mut materials: ResMut<Assets<StickmanMaterial>>,
+) {
+    for (color, own) in &rigs {
+        if let Some(mut material) = materials.get_mut(&own.0) {
+            material.color = color.0.into();
+        }
     }
 }

@@ -90,6 +90,24 @@ pub struct FootBones {
     pub right: Entity,
 }
 
+/// Every entity the rig's limbs reach for or bend towards, `[left, right]`.
+///
+/// The targets and poles are spawned by the rig rather than the game, so without this a game that
+/// wants to move an arm has nothing to hold. Most of the time [`crate::pose::StickmanPose`] is the
+/// better handle — it reaches *over* these rather than moving them, so the gait never notices —
+/// but a game that wants the underlying entities has them here.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct LimbTargets {
+    pub hands: [Entity; 2],
+    pub feet: [Entity; 2],
+    pub elbow_poles: [Entity; 2],
+    pub knee_poles: [Entity; 2],
+}
+
+/// Where a hand hangs at rest, in the rig root's space: by the hip, an arm's length below the
+/// shoulder. See `wire_up_rig` for how this was arrived at.
+pub const HAND_REST: Vec3 = Vec3::new(0.22, 0.62, 0.0);
+
 /// Marks an entity a foot is trying to reach. Placed by the gait, read by the IK.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct FootTarget {
@@ -208,8 +226,14 @@ fn wire_up_rig(
         .copied()
         .unwrap_or(GlobalTransform::IDENTITY);
 
+    let mut feet = [Entity::PLACEHOLDER; 2];
+    let mut knee_poles = [Entity::PLACEHOLDER; 2];
+    let mut hands = [Entity::PLACEHOLDER; 2];
+    let mut elbow_poles = [Entity::PLACEHOLDER; 2];
+
     for (foot, is_left) in [(foot_left, true), (foot_right, false)] {
         let side = if is_left { 1.0 } else { -1.0 };
+        let index = usize::from(!is_left);
 
         // Knees bend forwards, so the pole goes a long way out in front. Far enough that the rig
         // swinging does not swing the pole past the leg and flip the knee. Parented, because a pole
@@ -238,10 +262,13 @@ fn wire_up_rig(
             ))
             .id();
         commands.entity(foot).insert(IkChain::new(target, pole));
+        feet[index] = target;
+        knee_poles[index] = pole;
     }
 
     for (hand, is_left) in [(hand_left, true), (hand_right, false)] {
         let side = if is_left { 1.0 } else { -1.0 };
+        let index = usize::from(!is_left);
 
         // Elbows bend the other way from knees, hence the sign.
         //
@@ -260,9 +287,14 @@ fn wire_up_rig(
             ))
             .id();
         let target = commands
-            .spawn((Transform::from_xyz(side * 0.22, 0.62, 0.0), ChildOf(root)))
+            .spawn((
+                Transform::from_translation(HAND_REST * Vec3::new(side, 1.0, 1.0)),
+                ChildOf(root),
+            ))
             .id();
         commands.entity(hand).insert(IkChain::new(target, pole));
+        hands[index] = target;
+        elbow_poles[index] = pole;
     }
 
     // Optional: a rig with no torso just does not lean. Everything else still works, so this
@@ -287,6 +319,12 @@ fn wire_up_rig(
         FootBones {
             left: foot_left,
             right: foot_right,
+        },
+        LimbTargets {
+            hands,
+            feet,
+            elbow_poles,
+            knee_poles,
         },
     ));
 }

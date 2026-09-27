@@ -32,7 +32,9 @@
 //! down. A gait bug that is obvious in those numbers can be invisible on screen — see [`crate::ik`]
 //! for the one that cost the most.
 
+#[cfg(feature = "avian")]
 use avian3d::prelude::*;
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 
 /// Set `STICKMAN_GAIT_DEBUG` to have every solve logged.
@@ -42,7 +44,62 @@ use bevy::prelude::*;
 static GAIT_DEBUG: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("STICKMAN_GAIT_DEBUG").is_ok());
 
+use crate::pose::StickmanPose;
 use crate::rig::{FootTarget, Legs, RigReady, TorsoBone};
+
+/// What a rig's feet stand on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ground {
+    /// A flat floor at this height, everywhere. No physics world needed.
+    Plane(f32),
+    /// Whatever an avian ray hits on these layers.
+    ///
+    /// **A rig parented to a character controller needs a mask.** The ray already skips the rig
+    /// root, but the body a game hangs a rig off is the rig's *parent* — a capsule, right where the
+    /// feet are looking — so with everything on one layer each foot lands on top of its own owner's
+    /// collider and the character walks along at hip height. Put the room on its own layer and name
+    /// it here.
+    #[cfg(feature = "avian")]
+    Raycast(LayerMask),
+}
+
+impl Default for Ground {
+    fn default() -> Self {
+        #[cfg(feature = "avian")]
+        return Ground::Raycast(LayerMask::ALL);
+        #[cfg(not(feature = "avian"))]
+        return Ground::Plane(0.0);
+    }
+}
+
+/// Whether the rig is standing on anything. Goes on the rig root; absent means grounded.
+///
+/// The gait only knows how to walk. Off the ground there is nothing to step on, so while this is
+/// `false` the feet stop stepping and hang under the hips instead — tucked up by
+/// [`Gait::air_tuck`] — and the moment it turns `true` again both feet are put straight down under
+/// the body, which is what a landing looks like. A jump or a dive that wants its legs somewhere
+/// particular says so with [`StickmanPose`]; this is only the default.
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grounded(pub bool);
+
+impl Default for Grounded {
+    fn default() -> Self {
+        Grounded(true)
+    }
+}
+
+/// Put on a rig while it is off the ground, so the landing is noticed.
+#[derive(Component, Clone, Copy, Debug)]
+struct InAir;
+
+/// The ground, however this build finds it.
+#[derive(SystemParam)]
+pub struct GroundProbe<'w, 's> {
+    #[cfg(feature = "avian")]
+    spatial: SpatialQuery<'w, 's>,
+    #[cfg(not(feature = "avian"))]
+    _unused: std::marker::PhantomData<(&'w (), &'s ())>,
+}
 
 /// How a rig walks. Goes on the rig root, alongside [`Humanoid`](crate::rig::Humanoid).
 #[derive(Component, Clone, Copy, Debug)]
@@ -73,14 +130,10 @@ pub struct Gait {
     pub lead: f32,
     /// How far down to look for the ground from hip height.
     pub ground_reach: f32,
-    /// What counts as ground.
-    ///
-    /// **A rig parented to a character controller needs this.** The ray already skips the rig root,
-    /// but the body a game hangs a rig off is the rig's *parent* — a capsule, right where the feet
-    /// are looking — so with everything on one layer each foot lands on top of its own owner's
-    /// collider and the character walks along at hip height. Put the room on its own layer and name
-    /// it here.
-    pub ground_layers: LayerMask,
+    /// What counts as ground. See [`Ground`].
+    pub ground: Ground,
+    /// How far down the legs hang in the air, as a fraction of their reach. 1 is dead straight.
+    pub air_tuck: f32,
     /// How far the torso tips into a walk, in radians at [`Gait::lean_speed`] and above.
     ///
     /// Small, and worth having anyway: the feet and the body are driven by completely separate
@@ -112,7 +165,8 @@ impl Default for Gait {
             stance_width: 0.25,
             lead: 0.13,
             ground_reach: 2.0,
-            ground_layers: LayerMask::ALL,
+            ground: Ground::default(),
+            air_tuck: 0.8,
             lean_forward: 10_f32.to_radians(),
             lean_across: 5_f32.to_radians(),
             lean_speed: 2.5,
@@ -145,7 +199,10 @@ impl Plugin for GaitPlugin {
     fn build(&self, app: &mut App) {
         // Before the IK, which runs in `PostUpdate`: targets move, then the legs follow them in the
         // same frame. The other order costs a frame of lag on every step.
-        app.add_systems(Update, ((start_steps, advance_steps).chain(), lean_torso));
+        app.add_systems(
+            Update,
+            ((land, start_steps, advance_steps, hang_feet).chain(), lean_torso),
+        );
     }
 }
 
@@ -229,17 +286,30 @@ pub fn lean(local_velocity: Vec3, gait: &Gait) -> Quat {
 /// In `Update`, so the lean is propagated before the IK solves in `PostUpdate` — on this rig the
 /// torso carries the arms, and solving them from an un-leaned shoulder leaves the hands a frame
 /// behind the body.
+///
+/// A pose's own torso rotation goes on top of the lean rather than instead of it, so a smash
+/// wound up at a run still leans into the run.
 fn lean_torso(
-    rigs: Query<(&GlobalTransform, &Gait, &TorsoBone, Option<&GaitVelocity>), With<RigReady>>,
+    rigs: Query<
+        (
+            &GlobalTransform,
+            &Gait,
+            &TorsoBone,
+            Option<&GaitVelocity>,
+            Option<&StickmanPose>,
+        ),
+        With<RigReady>,
+    >,
     mut locals: Query<&mut Transform>,
 ) {
-    for (body, gait, torso, velocity) in &rigs {
+    for (body, gait, torso, velocity, pose) in &rigs {
         let velocity = velocity.copied().unwrap_or_default().0;
         let local = body.rotation().inverse() * velocity;
         let Ok(mut transform) = locals.get_mut(torso.entity) else {
             continue;
         };
-        transform.rotation = torso.rest * lean(local, gait);
+        let extra = pose.map_or(Quat::IDENTITY, |pose| pose.torso);
+        transform.rotation = torso.rest * lean(local, gait) * extra;
     }
 }
 
@@ -253,11 +323,11 @@ fn start_steps(
             Option<&GaitVelocity>,
             Option<&Legs>,
         ),
-        With<RigReady>,
+        (With<RigReady>, Without<InAir>),
     >,
     targets: Query<(Entity, &FootTarget, &GlobalTransform)>,
     stepping: Query<&Stepping>,
-    spatial: SpatialQuery,
+    probe: GroundProbe,
 ) {
     for (rig, body, gait, velocity, legs) in &rigs {
         let velocity = velocity.copied().unwrap_or_default().0;
@@ -277,7 +347,7 @@ fn start_steps(
             // that spot will have got to by the time the foot arrives.
             let here = stance(translation, facing, velocity, foot.is_left, gait);
             let ground = |point| {
-                let point = drop_to_ground(&spatial, point, gait, rig);
+                let point = drop_to_ground(&probe, point, gait, rig);
                 // Last, and after the ground: a target the leg cannot reach is not a target, it is
                 // a straight leg. See [`Legs::reachable`].
                 legs.map_or(point, |legs| legs.reachable(body, point))
@@ -314,13 +384,98 @@ fn start_steps(
 /// Falls back to the point itself when nothing is hit, which is what happens at the edge of a
 /// platform. A foot placed in mid-air looks better than one snapped to a distant floor, and the
 /// character is about to fall off anyway.
-fn drop_to_ground(spatial: &SpatialQuery, at: Vec3, gait: &Gait, rig: Entity) -> Vec3 {
-    let from = at + Vec3::Y * gait.ground_reach * 0.5;
-    let filter = SpatialQueryFilter::from_mask(gait.ground_layers).with_excluded_entities([rig]);
-    spatial
-        .cast_ray(from, Dir3::NEG_Y, gait.ground_reach, true, &filter)
-        .map(|hit| from + Vec3::NEG_Y * hit.distance)
-        .unwrap_or(at)
+fn drop_to_ground(probe: &GroundProbe, at: Vec3, gait: &Gait, rig: Entity) -> Vec3 {
+    match gait.ground {
+        Ground::Plane(height) => {
+            let _ = (probe, rig);
+            Vec3::new(at.x, height, at.z)
+        }
+        #[cfg(feature = "avian")]
+        Ground::Raycast(layers) => {
+            let from = at + Vec3::Y * gait.ground_reach * 0.5;
+            let filter = SpatialQueryFilter::from_mask(layers).with_excluded_entities([rig]);
+            probe
+                .spatial
+                .cast_ray(from, Dir3::NEG_Y, gait.ground_reach, true, &filter)
+                .map(|hit| from + Vec3::NEG_Y * hit.distance)
+                .unwrap_or(at)
+        }
+    }
+}
+
+/// Where a foot hangs in the air, in the rig root's space.
+pub fn hang(is_left: bool, gait: &Gait, legs: Option<&Legs>) -> Vec3 {
+    let side = if is_left { 1.0 } else { -1.0 };
+    // The same numbers `Legs` would measure off the shipped model, for a rig not yet measured.
+    let (hip, reach) = legs.map_or((Vec3::new(0.0, 0.9, 0.0), 1.04), |legs| (legs.hip, legs.reach));
+    Vec3::new(
+        hip.x + side * gait.stance_width * 0.8,
+        hip.y - reach * gait.air_tuck,
+        // A little forward, so the knees bend the way knees bend.
+        -0.08,
+    )
+}
+
+/// Leave the ground, and come back to it.
+///
+/// Taking off drops any step in progress: a step is a foot travelling between two places on the
+/// floor, and there is no floor. Landing puts both feet down under the body at once — the one-foot
+/// rule is about walking, and nobody lands a jump one foot at a time.
+fn land(
+    mut commands: Commands,
+    rigs: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &Gait,
+            &Grounded,
+            Has<InAir>,
+            Option<&Legs>,
+        ),
+        With<RigReady>,
+    >,
+    mut targets: Query<(Entity, &FootTarget, &mut Transform)>,
+    probe: GroundProbe,
+) {
+    for (rig, body, gait, grounded, in_air, legs) in &rigs {
+        match (grounded.0, in_air) {
+            (false, false) => {
+                commands.entity(rig).insert(InAir);
+                for (entity, foot, _) in &targets {
+                    if foot.rig == rig {
+                        commands.entity(entity).remove::<Stepping>();
+                    }
+                }
+            }
+            (true, true) => {
+                commands.entity(rig).remove::<InAir>();
+                let (_, facing, translation) = body.to_scale_rotation_translation();
+                for (_, foot, mut transform) in &mut targets {
+                    if foot.rig != rig {
+                        continue;
+                    }
+                    let here = stance(translation, facing, Vec3::ZERO, foot.is_left, gait);
+                    let point = drop_to_ground(&probe, here, gait, rig);
+                    transform.translation = legs.map_or(point, |legs| legs.reachable(body, point));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keep the feet under the hips while the rig is in the air.
+fn hang_feet(
+    rigs: Query<(Entity, &GlobalTransform, &Gait, Option<&Legs>), (With<RigReady>, With<InAir>)>,
+    mut targets: Query<(&FootTarget, &mut Transform)>,
+) {
+    for (rig, body, gait, legs) in &rigs {
+        for (foot, mut transform) in &mut targets {
+            if foot.rig == rig {
+                transform.translation = body.transform_point(hang(foot.is_left, gait, legs));
+            }
+        }
+    }
 }
 
 fn advance_steps(

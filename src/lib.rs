@@ -9,18 +9,39 @@
 pub mod gait;
 pub mod ik;
 pub mod material;
+pub mod pose;
 pub mod rig;
 pub mod two_bone;
 pub mod view;
 
+use bevy::app::{PluginGroup, PluginGroupBuilder};
+
+/// Everything a stickman needs: the material, the rig, the IK, the gait and the poses.
+pub struct StickmanPlugins;
+
+impl PluginGroup for StickmanPlugins {
+    fn build(self) -> PluginGroupBuilder {
+        PluginGroupBuilder::start::<Self>()
+            .add(material::StickmanMaterialPlugin)
+            .add(rig::RigPlugin)
+            .add(ik::IkPlugin)
+            .add(gait::GaitPlugin)
+            .add(pose::PosePlugin)
+    }
+}
+
 pub mod prelude {
-    pub use crate::gait::{Gait, GaitPlugin, GaitVelocity, Stepping, lean, stride, swing};
-    pub use crate::ik::{IkChain, IkPlugin, IkResult};
-    pub use crate::material::{Stickman, StickmanMaterial, StickmanMaterialPlugin};
+    pub use crate::gait::{
+        Gait, GaitPlugin, GaitVelocity, Ground, Grounded, Stepping, lean, stride, swing,
+    };
+    pub use crate::ik::{Aim, IkChain, IkPlugin, IkResult, IkSystems};
+    pub use crate::material::{Stickman, StickmanColor, StickmanMaterial, StickmanMaterialPlugin};
+    pub use crate::pose::{Easing, LimbPose, PosePlugin, PoseTrack, StickmanPose};
     pub use crate::rig::{
-        FootBones, FootTarget, HIP_DROP, HandBones, Humanoid, Legs, RigPlugin, RigReady, TorsoBone,
-        find_bone,
+        FootBones, FootTarget, HAND_REST, HIP_DROP, HandBones, Humanoid, Legs, LimbTargets,
+        RigPlugin, RigReady, TorsoBone, find_bone,
     };
     pub use crate::two_bone::{self, Reach, Solution};
     pub use crate::view::StickmanViewPlugin;
+    pub use crate::StickmanPlugins;
 }

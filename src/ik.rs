@@ -41,6 +41,23 @@ pub struct IkChain {
     /// straight at the pole.
     pub pole_angle: f32,
     pub enabled: bool,
+    /// Somewhere else to reach for, blended over [`IkChain::target`].
+    ///
+    /// This is how a pose takes a limb away from whatever normally drives it without disturbing
+    /// that driver: the gait keeps planting its foot target where it always would, and a jump or a
+    /// dive simply reaches somewhere else for as long as it wants to. Set by
+    /// [`crate::pose::StickmanPose`]; anything else may set it too.
+    pub aim: Option<Aim>,
+}
+
+/// A world-space override for one chain: where to reach and where to bend, and how much.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Aim {
+    pub at: Vec3,
+    /// Where to draw the joint instead of the chain's own pole, if anywhere.
+    pub pole: Option<Vec3>,
+    /// 0 is the chain's own target, 1 is [`Aim::at`].
+    pub weight: f32,
 }
 
 impl IkChain {
@@ -50,6 +67,21 @@ impl IkChain {
             pole,
             pole_angle: 0.0,
             enabled: true,
+            aim: None,
+        }
+    }
+
+    /// The target and pole the solver should use, given where the chain's own entities are.
+    pub fn resolve(&self, target: Vec3, pole: Vec3) -> (Vec3, Vec3) {
+        match self.aim {
+            Some(aim) if aim.weight > 0.0 => {
+                let weight = aim.weight.min(1.0);
+                (
+                    target.lerp(aim.at, weight),
+                    aim.pole.map_or(pole, |wanted| pole.lerp(wanted, weight)),
+                )
+            }
+            _ => (target, pole),
         }
     }
 }
@@ -91,6 +123,10 @@ pub struct IkResult {
 /// subtrees whose `Transform` actually changed, which is the four bones this just wrote.
 pub struct IkPlugin;
 
+/// The solve and the propagation after it, for anything that has to aim a chain first.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IkSystems;
+
 impl Plugin for IkPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(
@@ -102,6 +138,7 @@ impl Plugin for IkPlugin {
                 sync_simple_transforms,
             )
                 .chain()
+                .in_set(IkSystems)
                 .after(TransformSystems::Propagate),
         );
     }
@@ -138,6 +175,7 @@ pub fn solve_chains(
         let (Ok(target), Ok(pole)) = (globals.get(chain.target), globals.get(chain.pole)) else {
             continue;
         };
+        let (target_at, pole_at) = chain.resolve(target.translation(), pole.translation());
 
         let root_at = root_global.translation();
         let joint_at = joint_global.translation();
@@ -153,8 +191,8 @@ pub fn solve_chains(
 
         let solved = two_bone::solve(
             root_at,
-            target.translation(),
-            pole.translation(),
+            target_at,
+            pole_at,
             upper,
             lower,
             chain.pole_angle,
@@ -195,14 +233,14 @@ pub fn solve_chains(
         if *IK_DEBUG {
             info!(
                 "chain end={end} upper={upper:.3} lower={lower:.3} target={:?} reach={:?} err={:.3}",
-                target.translation(),
+                target_at,
                 solved.reach,
-                solved.end.distance(target.translation()),
+                solved.end.distance(target_at),
             );
         }
         commands.entity(end).insert(IkResult {
             reach: solved.reach,
-            error: solved.end.distance(target.translation()),
+            error: solved.end.distance(target_at),
             joint: solved.joint,
             end: solved.end,
         });

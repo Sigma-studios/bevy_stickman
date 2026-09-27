@@ -9,9 +9,26 @@ repository = "https://github.com/Sigma-studios/bevy_stickman"
 # Detached from any parent workspace, the same way `socks` is.
 [workspace]
 
+[features]
+default = ["avian"]
+# Find the ground by casting rays into an avian world. Without it a rig can only stand on a flat
+# plane at a known height — which is all a game with a flat floor needs, and it spares that game a
+# physics world it would otherwise carry only for its feet.
+avian = ["dep:avian3d"]
+
 [dependencies]
 bevy = "0.19"
+avian3d = { version = "0.7", optional = true }
+
+[dev-dependencies]
 avian3d = "0.7"
+
+[[example]]
+name = "walk"
+required-features = ["avian"]
+
+[[example]]
+name = "actions"
 
 [lints.clippy]
 # Bevy injects system arguments, so systems naturally take more than seven.
