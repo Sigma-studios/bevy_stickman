@@ -324,7 +324,7 @@ fn screenshot(mut commands: Commands, mut frame: Local<u32>, mut exit: MessageWr
         .ok()
         .and_then(|n| n.parse().ok())
         .unwrap_or(1);
-    if *frame >= after && (*frame - after) % 2 == 0 && (*frame - after) / 2 < burst {
+    if *frame >= after && (*frame - after).is_multiple_of(2) && (*frame - after) / 2 < burst {
         let path = if burst == 1 {
             path
         } else {
