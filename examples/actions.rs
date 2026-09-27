@@ -4,7 +4,7 @@
 //! [`Ground::Plane`], which is all a flat room needs.
 //!
 //! - `ACTION=<name>` holds one pose instead of cycling (`ready`, `bump`, `set`, `block`, `smash`,
-//!   `jump`, `dive`).
+//!   `jump`, `dive`, `run`).
 //! - `ACTION_SHOT=path.png` saves a frame after `ACTION_FRAMES` (default 120) and quits, for
 //!   looking at a pose from a script.
 
@@ -27,9 +27,14 @@ enum Action {
     Smash,
     Jump,
     Dive,
+    /// Running at 7.5 m/s: the run cycle rather than the walk.
+    Run,
 }
 
-const ALL: [Action; 7] = [
+/// How fast [`Action::Run`] runs.
+const RUN_SPEED: f32 = 7.5;
+
+const ALL: [Action; 8] = [
     Action::Ready,
     Action::Bump,
     Action::Set,
@@ -37,6 +42,7 @@ const ALL: [Action; 7] = [
     Action::Smash,
     Action::Jump,
     Action::Dive,
+    Action::Run,
 ];
 
 impl Action {
@@ -70,15 +76,35 @@ impl Action {
             ),
             Action::Bump => {
                 let track = PoseTrack::new()
-                    .key(0.0, hands(Vec3::new(0.25, 1.0, -0.35), Vec3::new(1.0, 0.6, 0.5)), Easing::Smooth)
-                    .key(0.35, hands(Vec3::new(0.04, 0.8, -0.5), Vec3::new(0.6, 0.4, 1.0)), Easing::Out)
-                    .key(0.6, hands(Vec3::new(0.04, 1.05, -0.6), Vec3::new(0.6, 0.4, 1.0)), Easing::Smooth);
+                    .key(
+                        0.0,
+                        hands(Vec3::new(0.25, 1.0, -0.35), Vec3::new(1.0, 0.6, 0.5)),
+                        Easing::Smooth,
+                    )
+                    .key(
+                        0.35,
+                        hands(Vec3::new(0.04, 0.8, -0.5), Vec3::new(0.6, 0.4, 1.0)),
+                        Easing::Out,
+                    )
+                    .key(
+                        0.6,
+                        hands(Vec3::new(0.04, 1.05, -0.6), Vec3::new(0.6, 0.4, 1.0)),
+                        Easing::Smooth,
+                    );
                 (track.sample(t), -0.25 + 0.12 * arc, 0.0, true)
             }
             Action::Set => {
                 let track = PoseTrack::new()
-                    .key(0.0, hands(Vec3::new(0.14, 1.75, -0.2), Vec3::new(1.0, 1.2, 0.3)), Easing::Smooth)
-                    .key(0.5, hands(Vec3::new(0.1, 2.1, -0.35), Vec3::new(1.0, 1.4, 0.3)), Easing::Out);
+                    .key(
+                        0.0,
+                        hands(Vec3::new(0.14, 1.75, -0.2), Vec3::new(1.0, 1.2, 0.3)),
+                        Easing::Smooth,
+                    )
+                    .key(
+                        0.5,
+                        hands(Vec3::new(0.1, 2.1, -0.35), Vec3::new(1.0, 1.4, 0.3)),
+                        Easing::Out,
+                    );
                 (track.sample(t), -0.12 + 0.1 * arc, 0.0, true)
             }
             Action::Block => (
@@ -90,16 +116,20 @@ impl Action {
             Action::Smash => {
                 let wind = StickmanPose {
                     hands: [
-                        LimbPose::at(Vec3::new(0.3, 1.9, -0.45)).with_pole(Vec3::new(1.0, 1.4, 0.0)),
-                        LimbPose::at(Vec3::new(-0.35, 1.95, 0.35)).with_pole(Vec3::new(-1.0, 1.2, 0.0)),
+                        LimbPose::at(Vec3::new(0.3, 1.9, -0.45))
+                            .with_pole(Vec3::new(1.0, 1.4, 0.0)),
+                        LimbPose::at(Vec3::new(-0.35, 1.95, 0.35))
+                            .with_pole(Vec3::new(-1.0, 1.2, 0.0)),
                     ],
                     torso: Quat::from_rotation_y(-0.5) * Quat::from_rotation_x(0.25),
                     ..default()
                 };
                 let hit = StickmanPose {
                     hands: [
-                        LimbPose::at(Vec3::new(0.3, 1.2, -0.35)).with_pole(Vec3::new(1.0, 1.0, 0.0)),
-                        LimbPose::at(Vec3::new(-0.1, 2.15, -0.45)).with_pole(Vec3::new(-1.0, 1.4, 0.3)),
+                        LimbPose::at(Vec3::new(0.3, 1.2, -0.35))
+                            .with_pole(Vec3::new(1.0, 1.0, 0.0)),
+                        LimbPose::at(Vec3::new(-0.1, 2.15, -0.45))
+                            .with_pole(Vec3::new(-1.0, 1.4, 0.3)),
                     ],
                     torso: Quat::from_rotation_y(0.3) * Quat::from_rotation_x(-0.3),
                     ..default()
@@ -107,7 +137,8 @@ impl Action {
                 let follow = StickmanPose {
                     hands: [
                         LimbPose::at(Vec3::new(0.3, 0.9, -0.2)).with_pole(Vec3::new(1.0, 0.8, 0.0)),
-                        LimbPose::at(Vec3::new(0.15, 0.9, -0.4)).with_pole(Vec3::new(-0.5, 1.0, 0.5)),
+                        LimbPose::at(Vec3::new(0.15, 0.9, -0.4))
+                            .with_pole(Vec3::new(-0.5, 1.0, 0.5)),
                     ],
                     torso: Quat::from_rotation_y(0.4) * Quat::from_rotation_x(-0.2),
                     ..default()
@@ -120,12 +151,15 @@ impl Action {
                 (track.sample(t), 0.8 * arc, 0.0, arc < 0.05)
             }
             Action::Jump => (StickmanPose::default(), 0.7 * arc, 0.0, arc < 0.05),
+            Action::Run => (StickmanPose::default(), -0.06, 0.0, true),
             Action::Dive => {
                 let stretched = StickmanPose {
                     hands: both(Vec3::new(0.12, 2.15, -0.15), Vec3::new(0.8, 1.6, 1.0)),
                     feet: [
-                        LimbPose::at(Vec3::new(0.14, -0.08, 0.25)).with_pole(Vec3::new(0.3, 0.5, -1.0)),
-                        LimbPose::at(Vec3::new(-0.14, -0.08, 0.25)).with_pole(Vec3::new(-0.3, 0.5, -1.0)),
+                        LimbPose::at(Vec3::new(0.14, -0.08, 0.25))
+                            .with_pole(Vec3::new(0.3, 0.5, -1.0)),
+                        LimbPose::at(Vec3::new(-0.14, -0.08, 0.25))
+                            .with_pole(Vec3::new(-0.3, 0.5, -1.0)),
                     ],
                     ..default()
                 };
@@ -138,6 +172,9 @@ impl Action {
 
 #[derive(Component)]
 struct Body;
+
+#[derive(Component)]
+struct Follow;
 
 #[derive(Component)]
 struct Label;
@@ -166,6 +203,7 @@ fn setup(
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     commands.spawn((
+        Follow,
         Camera3d::default(),
         Transform::from_xyz(2.6, 1.6, -1.6).looking_at(Vec3::new(0.0, 1.0, 0.0), Vec3::Y),
     ));
@@ -214,8 +252,18 @@ fn setup(
 fn perform(
     time: Res<Time>,
     showing: Res<Showing>,
-    mut bodies: Query<(&mut Transform, &mut StickmanPose, &mut Grounded), With<Body>>,
+    mut bodies: Query<
+        (
+            &mut Transform,
+            &mut StickmanPose,
+            &mut Grounded,
+            &mut GaitVelocity,
+        ),
+        (With<Body>, Without<Follow>),
+    >,
+    mut cameras: Query<&mut Transform, With<Follow>>,
     mut labels: Query<&mut Text, With<Label>>,
+    mut travelled: Local<f32>,
 ) {
     let elapsed = time.elapsed_secs();
     let (action, t) = match showing.fixed {
@@ -226,15 +274,36 @@ fn perform(
         }
     };
     let (pose, height, pitch, grounded) = action.at(t);
-    for (mut transform, mut current, mut feet) in &mut bodies {
+    let running = action == Action::Run;
+    if running {
+        *travelled += RUN_SPEED * time.delta_secs();
+    }
+    for (mut transform, mut current, mut feet, mut velocity) in &mut bodies {
         // The pitch is about the hips rather than the feet, so a dive tips over forwards instead
         // of falling flat from the ankles.
         let hips = Vec3::Y * 0.9;
         let rotation = Quat::from_rotation_x(-pitch.min(FRAC_PI_2));
         transform.rotation = rotation;
-        transform.translation = Vec3::new(0.0, height - HIP_DROP, 0.0) + hips - rotation * hips;
+        // Running goes down -z, and the camera goes with it, side-on.
+        let along = Vec3::new(0.0, 0.0, -*travelled);
+        transform.translation =
+            along + Vec3::new(0.0, height - HIP_DROP, 0.0) + hips - rotation * hips;
         *current = pose;
         feet.0 = grounded;
+        velocity.0 = if running {
+            Vec3::NEG_Z * RUN_SPEED
+        } else {
+            Vec3::ZERO
+        };
+        for mut camera in &mut cameras {
+            let at = along + Vec3::Y * 0.9;
+            *camera = if running {
+                Transform::from_translation(at + Vec3::new(3.2, 0.4, 0.0)).looking_at(at, Vec3::Y)
+            } else {
+                Transform::from_translation(along + Vec3::new(2.6, 1.6, -1.6))
+                    .looking_at(along + Vec3::Y, Vec3::Y)
+            };
+        }
     }
     for mut label in &mut labels {
         **label = format!("{action:?}");
@@ -250,11 +319,21 @@ fn screenshot(mut commands: Commands, mut frame: Local<u32>, mut exit: MessageWr
         .ok()
         .and_then(|frames| frames.parse().ok())
         .unwrap_or(120);
-    if *frame == after {
+    // `ACTION_BURST=n`: n frames, two apart, as path-0.png, path-1.png, … to see a motion.
+    let burst: u32 = std::env::var("ACTION_BURST")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    if *frame >= after && (*frame - after) % 2 == 0 && (*frame - after) / 2 < burst {
+        let path = if burst == 1 {
+            path
+        } else {
+            path.replace(".png", &format!("-{}.png", (*frame - after) / 2))
+        };
         commands
             .spawn(Screenshot::primary_window())
             .observe(save_to_disk(path));
-    } else if *frame == after + 8 {
+    } else if *frame == after + burst * 2 + 8 {
         exit.write(AppExit::Success);
     }
 }

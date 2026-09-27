@@ -107,7 +107,9 @@ fn swap_materials(
             let own = materials.add(StickmanMaterial {
                 color: color.0.into(),
             });
-            commands.entity(ready.entity).insert(OwnMaterial(own.clone()));
+            commands
+                .entity(ready.entity)
+                .insert(OwnMaterial(own.clone()));
             own
         }
         None => handle.0.clone(),

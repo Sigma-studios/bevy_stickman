@@ -31,8 +31,9 @@ impl PluginGroup for StickmanPlugins {
 }
 
 pub mod prelude {
+    pub use crate::StickmanPlugins;
     pub use crate::gait::{
-        Gait, GaitPlugin, GaitVelocity, Ground, Grounded, Stepping, lean, stride, swing,
+        Gait, GaitPlugin, GaitVelocity, Ground, Grounded, Running, Stepping, lean, stride, swing,
     };
     pub use crate::ik::{Aim, IkChain, IkPlugin, IkResult, IkSystems};
     pub use crate::material::{Stickman, StickmanColor, StickmanMaterial, StickmanMaterialPlugin};
@@ -43,5 +44,4 @@ pub mod prelude {
     };
     pub use crate::two_bone::{self, Reach, Solution};
     pub use crate::view::StickmanViewPlugin;
-    pub use crate::StickmanPlugins;
 }

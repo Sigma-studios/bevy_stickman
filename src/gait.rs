@@ -88,6 +88,29 @@ impl Default for Grounded {
     }
 }
 
+/// Put on a rig while it runs.
+///
+/// **The walk cannot run.** It keeps one foot planted at all times and swings the other across the
+/// whole stride before the planted one may leave, so the only way it keeps up with a fast body is
+/// to swing faster: at 7.5 m/s that is twenty steps a second, a millipede. A run is a different
+/// shape. Each foot follows its own cycle, half a cycle apart — on the ground for a short
+/// [`Gait::run_duty`] under the body, then a long swing through the air to the next touchdown —
+/// at a nearly fixed cadence, and a faster run is a longer stride.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct Running {
+    /// Through the cycle, 0..1. The left foot touches down at 0, the right at 0.5.
+    pub phase: f32,
+    planted: [Vec3; 2],
+    lifted: [Vec3; 2],
+}
+
+impl Running {
+    /// Where a foot is in its own cycle, 0..1, touching down at 0.
+    pub fn foot_phase(&self, is_left: bool) -> f32 {
+        (self.phase + if is_left { 0.0 } else { 0.5 }).fract()
+    }
+}
+
 /// Put on a rig while it is off the ground, so the landing is noticed.
 #[derive(Component, Clone, Copy, Debug)]
 struct InAir;
@@ -134,6 +157,15 @@ pub struct Gait {
     pub ground: Ground,
     /// How far down the legs hang in the air, as a fraction of their reach. 1 is dead straight.
     pub air_tuck: f32,
+    /// Above this speed the rig runs rather than walks: see [`Running`]. Infinite never runs.
+    pub run_from: f32,
+    /// Seconds for one full running cycle — a step with each foot.
+    pub run_cycle: f32,
+    /// The fraction of the cycle each foot spends on the ground. Under a half, so there is a moment
+    /// with both feet in the air: that is the difference between a run and a fast walk.
+    pub run_duty: f32,
+    /// How high a running foot swings.
+    pub run_step_height: f32,
     /// How far the torso tips into a walk, in radians at [`Gait::lean_speed`] and above.
     ///
     /// Small, and worth having anyway: the feet and the body are driven by completely separate
@@ -167,6 +199,12 @@ impl Default for Gait {
             ground_reach: 2.0,
             ground: Ground::default(),
             air_tuck: 0.8,
+            run_from: 3.0,
+            // About three steps a second, which is what people run at whatever their speed: they
+            // go faster by striding further, not by stepping quicker.
+            run_cycle: 0.62,
+            run_duty: 0.24,
+            run_step_height: 0.32,
             lean_forward: 10_f32.to_radians(),
             lean_across: 5_f32.to_radians(),
             lean_speed: 2.5,
@@ -201,7 +239,10 @@ impl Plugin for GaitPlugin {
         // same frame. The other order costs a frame of lag on every step.
         app.add_systems(
             Update,
-            ((land, start_steps, advance_steps, hang_feet).chain(), lean_torso),
+            (
+                (land, start_steps, advance_steps, run, hang_feet).chain(),
+                lean_torso,
+            ),
         );
     }
 }
@@ -323,7 +364,7 @@ fn start_steps(
             Option<&GaitVelocity>,
             Option<&Legs>,
         ),
-        (With<RigReady>, Without<InAir>),
+        (With<RigReady>, Without<InAir>, Without<Running>),
     >,
     targets: Query<(Entity, &FootTarget, &GlobalTransform)>,
     stepping: Query<&Stepping>,
@@ -403,11 +444,100 @@ fn drop_to_ground(probe: &GroundProbe, at: Vec3, gait: &Gait, rig: Entity) -> Ve
     }
 }
 
+/// Start and stop running, and place the feet of every rig that is.
+fn run(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut rigs: Query<
+        (
+            Entity,
+            &GlobalTransform,
+            &Gait,
+            Option<&GaitVelocity>,
+            Option<&Legs>,
+            Option<&mut Running>,
+        ),
+        (With<RigReady>, Without<InAir>),
+    >,
+    mut targets: Query<(Entity, &FootTarget, &mut Transform)>,
+    probe: GroundProbe,
+) {
+    for (rig, body, gait, velocity, legs, running) in &mut rigs {
+        let velocity = velocity.copied().unwrap_or_default().0;
+        let flat = Vec3::new(velocity.x, 0.0, velocity.z);
+        let speed = flat.length();
+        let Some(mut running) = running else {
+            if speed > gait.run_from {
+                // From wherever the walk left the feet, and nothing half-stepped.
+                let mut planted = [Vec3::ZERO; 2];
+                for (entity, foot, transform) in &targets {
+                    if foot.rig == rig {
+                        planted[usize::from(!foot.is_left)] = transform.translation;
+                        commands.entity(entity).remove::<Stepping>();
+                    }
+                }
+                commands.entity(rig).insert(Running {
+                    phase: 0.0,
+                    planted,
+                    lifted: planted,
+                });
+            }
+            continue;
+        };
+        // A little below the threshold before walking again, so a speed hovering around it does
+        // not flicker between the two.
+        if speed < gait.run_from * 0.8 {
+            commands.entity(rig).remove::<Running>();
+            continue;
+        }
+
+        let before = running.phase;
+        running.phase = (before + time.delta_secs() / gait.run_cycle.max(1e-3)).fract();
+        let (_, facing, translation) = body.to_scale_rotation_translation();
+        // The body passes over a planted foot halfway through its stance.
+        let half_stance = gait.run_duty * gait.run_cycle * 0.5;
+
+        for (_, foot, mut transform) in &mut targets {
+            if foot.rig != rig {
+                continue;
+            }
+            let side = usize::from(!foot.is_left);
+            let offset = if foot.is_left { 0.0 } else { 0.5 };
+            let was = (before + offset).fract();
+            let now = running.foot_phase(foot.is_left);
+            let under = stance(translation, facing, Vec3::ZERO, foot.is_left, gait);
+            let ground = |point: Vec3| drop_to_ground(&probe, point, gait, rig);
+
+            let at = if now < gait.run_duty {
+                let touched_down = was >= gait.run_duty || now < was;
+                if touched_down {
+                    running.planted[side] = ground(under + flat * half_stance);
+                }
+                running.planted[side]
+            } else {
+                if was < gait.run_duty && now >= was {
+                    running.lifted[side] = running.planted[side];
+                }
+                let along = (now - gait.run_duty) / (1.0 - gait.run_duty);
+                let until_touchdown = (1.0 - now) * gait.run_cycle;
+                let next = ground(under + flat * (until_touchdown + half_stance));
+                let eased = along * along * (3.0 - 2.0 * along);
+                let mut at = running.lifted[side].lerp(next, eased);
+                at.y += gait.run_step_height * (std::f32::consts::PI * along).sin();
+                at
+            };
+            transform.translation = legs.map_or(at, |legs| legs.reachable(body, at));
+        }
+    }
+}
+
 /// Where a foot hangs in the air, in the rig root's space.
 pub fn hang(is_left: bool, gait: &Gait, legs: Option<&Legs>) -> Vec3 {
     let side = if is_left { 1.0 } else { -1.0 };
     // The same numbers `Legs` would measure off the shipped model, for a rig not yet measured.
-    let (hip, reach) = legs.map_or((Vec3::new(0.0, 0.9, 0.0), 1.04), |legs| (legs.hip, legs.reach));
+    let (hip, reach) = legs.map_or((Vec3::new(0.0, 0.9, 0.0), 1.04), |legs| {
+        (legs.hip, legs.reach)
+    });
     Vec3::new(
         hip.x + side * gait.stance_width * 0.8,
         hip.y - reach * gait.air_tuck,
@@ -440,7 +570,7 @@ fn land(
     for (rig, body, gait, grounded, in_air, legs) in &rigs {
         match (grounded.0, in_air) {
             (false, false) => {
-                commands.entity(rig).insert(InAir);
+                commands.entity(rig).insert(InAir).remove::<Running>();
                 for (entity, foot, _) in &targets {
                     if foot.rig == rig {
                         commands.entity(entity).remove::<Stepping>();

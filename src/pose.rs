@@ -69,10 +69,20 @@ impl LimbPose {
     /// position worth blending from.
     pub fn lerp(self, other: Self, t: f32) -> Self {
         let from = if self.weight > 0.0 { self.at } else { other.at };
-        let to = if other.weight > 0.0 { other.at } else { self.at };
+        let to = if other.weight > 0.0 {
+            other.at
+        } else {
+            self.at
+        };
         let pole = match (self.pole, other.pole) {
             (Some(a), Some(b)) => Some(a.lerp(b, t)),
-            (a, b) => if t < 0.5 { a.or(b) } else { b.or(a) },
+            (a, b) => {
+                if t < 0.5 {
+                    a.or(b)
+                } else {
+                    b.or(a)
+                }
+            }
         };
         Self {
             at: from.lerp(to, t),
@@ -291,9 +301,10 @@ mod tests {
             ],
             ..default()
         };
-        let track = PoseTrack::new()
-            .key(0.2, down, Easing::Linear)
-            .key(0.8, arms_up(), Easing::Linear);
+        let track =
+            PoseTrack::new()
+                .key(0.2, down, Easing::Linear)
+                .key(0.8, arms_up(), Easing::Linear);
         assert_eq!(track.sample(0.0), down);
         assert_eq!(track.sample(1.0), arms_up());
         let mid = track.sample(0.5).hands[0].at.y;

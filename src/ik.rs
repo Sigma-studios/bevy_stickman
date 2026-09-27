@@ -189,14 +189,7 @@ pub fn solve_chains(
             continue;
         }
 
-        let solved = two_bone::solve(
-            root_at,
-            target_at,
-            pole_at,
-            upper,
-            lower,
-            chain.pole_angle,
-        );
+        let solved = two_bone::solve(root_at, target_at, pole_at, upper, lower, chain.pole_angle);
 
         // Swing the root bone so the joint lands where the solver put it.
         let root_world = root_global.rotation();
