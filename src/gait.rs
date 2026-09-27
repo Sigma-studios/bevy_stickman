@@ -200,11 +200,12 @@ impl Default for Gait {
             ground: Ground::default(),
             air_tuck: 0.8,
             run_from: 3.0,
-            // About three steps a second, which is what people run at whatever their speed: they
-            // go faster by striding further, not by stepping quicker.
-            run_cycle: 0.62,
-            run_duty: 0.24,
-            run_step_height: 0.32,
+            // About four and a half steps a second: people go faster mostly by striding further,
+            // but these legs are a metre long, and a stride sized for a person's reads as a
+            // cartoon bound on them.
+            run_cycle: 0.44,
+            run_duty: 0.3,
+            run_step_height: 0.22,
             lean_forward: 10_f32.to_radians(),
             lean_across: 5_f32.to_radians(),
             lean_speed: 2.5,

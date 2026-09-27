@@ -5,6 +5,7 @@
 //!
 //! - `ACTION=<name>` holds one pose instead of cycling (`ready`, `bump`, `set`, `block`, `smash`,
 //!   `jump`, `dive`, `run`).
+//! - `RUN_CYCLE=0.4` overrides [`Gait::run_cycle`] for `run`, to try cadences.
 //! - `ACTION_SHOT=path.png` saves a frame after `ACTION_FRAMES` (default 120) and quits, for
 //!   looking at a pose from a script.
 
@@ -229,6 +230,10 @@ fn setup(
         Humanoid::default(),
         Gait {
             ground: Ground::Plane(0.0),
+            run_cycle: std::env::var("RUN_CYCLE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(Gait::default().run_cycle),
             ..default()
         },
         GaitVelocity::default(),
