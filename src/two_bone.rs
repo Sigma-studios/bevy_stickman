@@ -30,6 +30,9 @@ pub struct Solution {
     /// Equal to the target when it is in range, and the furthest point along the direction of the
     /// target when it is not.
     pub end: Vec3,
+    /// The normal of the plane the chain bends in, perpendicular to both bones — the hinge axis
+    /// of the joint. What pins down a bone's roll: see [`orient`].
+    pub normal: Vec3,
     pub reach: Reach,
 }
 
@@ -113,6 +116,7 @@ pub fn solve(
     Solution {
         joint,
         end: root + axis * distance,
+        normal: axis.cross(bend),
         reach,
     }
 }
@@ -128,6 +132,26 @@ fn perpendicular_towards(axis: Vec3, towards: Vec3) -> Vec3 {
     flattened
         .try_normalize()
         .unwrap_or_else(|| axis.any_orthonormal_vector())
+}
+
+/// The rotation taking a bone's own `axis` onto `to_axis` **and** its own `normal` onto
+/// `to_normal`: where the bone points, and its roll about that.
+///
+/// This is what a two-bone solve has to write, rather than [`aim`]'s shortest swing. A swing says
+/// nothing about roll, so a bone swung from wherever it was last frame picks up a little twist
+/// every time the limb traces a loop and never gives it back — measured, a knee chasing a target
+/// round a circle and back to where it started was twisted 45° off its thigh after one lap and
+/// 180° after four, which on a skinned leg is a limb wrung down to a point. Taking the roll from
+/// the bend plane instead makes the pose a function of the target and pole alone.
+///
+/// Both pairs need not be exactly perpendicular; each normal is orthogonalised against its axis.
+pub fn orient(axis: Vec3, normal: Vec3, to_axis: Vec3, to_normal: Vec3) -> Quat {
+    let basis = |axis: Vec3, normal: Vec3| {
+        let axis = axis.normalize();
+        let normal = perpendicular_towards(axis, normal);
+        Mat3::from_cols(axis, normal, axis.cross(normal))
+    };
+    Quat::from_mat3(&(basis(to_axis, to_normal) * basis(axis, normal).transpose())).normalize()
 }
 
 /// Rotate a bone so that it points from `from` towards `to`, and return the new **world** rotation.

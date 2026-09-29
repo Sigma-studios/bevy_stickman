@@ -86,6 +86,14 @@ impl IkChain {
     }
 }
 
+/// How a chain's two bones are rolled about their own length at rest: the normal of the plane the
+/// limb bends in, in each bone's own space. Recorded by the first solve.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct IkRest {
+    pub upper: Vec3,
+    pub lower: Vec3,
+}
+
 /// What the last solve did, for debugging a rig that looks wrong.
 ///
 /// [`Reach::Stretched`] every frame means the target is out of the limb's range, which is a
@@ -147,12 +155,12 @@ impl Plugin for IkPlugin {
 /// Solve every chain, writing local rotations onto the root and joint bones.
 pub fn solve_chains(
     mut commands: Commands,
-    chains: Query<(Entity, &IkChain)>,
+    chains: Query<(Entity, &IkChain, Option<&IkRest>)>,
     parents: Query<&ChildOf>,
     globals: Query<&GlobalTransform>,
     mut locals: Query<&mut Transform>,
 ) {
-    for (end, chain) in &chains {
+    for (end, chain, rest) in &chains {
         if !chain.enabled {
             continue;
         }
@@ -191,25 +199,30 @@ pub fn solve_chains(
 
         let solved = two_bone::solve(root_at, target_at, pole_at, upper, lower, chain.pole_angle);
 
-        // Swing the root bone so the joint lands where the solver put it.
-        let root_world = root_global.rotation();
-        let swing = Quat::from_rotation_arc(
-            (joint_at - root_at).normalize(),
-            (solved.joint - root_at).normalize(),
-        );
-        let root_solved = swing * root_world;
+        // Which way each bone points, in its own space, is where its child sits. How it is rolled
+        // about that is taken from the rest pose, the first time the chain is seen, against the
+        // chain's own pole: the one frame where the bones are known to be as the model was built.
+        let (Ok(joint_local), Ok(end_local)) = (locals.get(joint), locals.get(end)) else {
+            continue;
+        };
+        let (upper_axis, lower_axis) = (joint_local.translation, end_local.translation);
+        let rest = rest.copied().unwrap_or_else(|| {
+            let normal = two_bone::solve(root_at, end_at, pole.translation(), upper, lower, 0.0)
+                .normal;
+            let rest = IkRest {
+                upper: root_global.rotation().inverse() * normal,
+                lower: joint_global.rotation().inverse() * normal,
+            };
+            commands.entity(end).insert(rest);
+            rest
+        });
 
-        // The joint has been carried along by that swing, so the direction its own bone now points
-        // is the old one rotated by the same amount. Getting this wrong is the classic two-bone
-        // bug: the lower bone is aimed from a stale pose and the chain misses by exactly the
-        // root's correction.
-        let carried = swing * (end_at - joint_at);
-        let joint_solved = two_bone::aim(
-            swing * joint_global.rotation(),
-            carried,
-            solved.joint,
-            solved.end,
-        );
+        // Set outright, never swung from last frame's rotation: a swing leaves the roll to
+        // whatever path the limb took to get here, and it drifts. See [`two_bone::orient`].
+        let root_solved =
+            two_bone::orient(upper_axis, rest.upper, solved.joint - root_at, solved.normal);
+        let joint_solved =
+            two_bone::orient(lower_axis, rest.lower, solved.end - solved.joint, solved.normal);
 
         // Back into the hierarchy's local space.
         let above = above_root
@@ -444,5 +457,51 @@ mod tests {
             reached.distance(Vec3::new(0.0, 0.0, 0.0)) < 1e-4,
             "a disabled chain moved the ankle to {reached:?}",
         );
+    }
+    /// The same target and pole give the same pose, however the limb got there.
+    ///
+    /// The bug this guards against: bones swung from last frame's rotation kept whatever roll the
+    /// path had left them with, so a leg traced round a loop came back twisted — 45° at the knee
+    /// per lap, 180° after four, a skinned leg wrung down to a point. Every other test here checks
+    /// where the joints *are*, which that bug never touched.
+    #[test]
+    fn a_limb_traced_round_a_loop_comes_back_untwisted() {
+        let mut app = app();
+        let start = Vec3::new(0.2, 0.3, 0.1);
+        let (ankle, target) = rig(&mut app, 0.5, start, Vec3::new(0.0, 0.5, 9.0));
+        let knee = app.world().entity(ankle).get::<ChildOf>().unwrap().parent();
+        let hip = app.world().entity(knee).get::<ChildOf>().unwrap().parent();
+        let rotation = |app: &App, bone: Entity| {
+            app.world().entity(bone).get::<Transform>().unwrap().rotation
+        };
+        let move_to = |app: &mut App, at: Vec3| {
+            app.world_mut()
+                .entity_mut(target)
+                .get_mut::<Transform>()
+                .unwrap()
+                .translation = at;
+            app.update();
+        };
+        app.update();
+        app.update();
+        let (hip_before, knee_before) = (rotation(&app, hip), rotation(&app, knee));
+
+        for _ in 0..5 {
+            for step in 0..60 {
+                let turn = step as f32 / 60.0 * std::f32::consts::TAU;
+                let offset = Vec3::new(
+                    0.3 * turn.sin(),
+                    0.25 * (1.0 - turn.cos()),
+                    0.3 * (2.0 * turn).sin(),
+                );
+                move_to(&mut app, start + offset);
+            }
+        }
+        move_to(&mut app, start);
+
+        for (bone, before, what) in [(hip, hip_before, "hip"), (knee, knee_before, "knee")] {
+            let drift = rotation(&app, bone).angle_between(before).to_degrees();
+            assert!(drift < 0.1, "the {what} came back {drift:.1}° off where it started");
+        }
     }
 }
