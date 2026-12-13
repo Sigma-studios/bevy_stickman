@@ -11,8 +11,17 @@
 //! Name lookups are the fragile part of driving an imported skeleton — a bone renamed in Blender
 //! turns into a system that quietly stops running. They happen once, at setup, where a missing bone
 //! is one loud warning naming the bone it wanted.
+//!
+//! # A skeleton without a glTF
+//!
+//! A game that draws its own character — rigid parts hung on the bones, say — does not need the
+//! model, only its skeleton. Put a [`SkeletonSpec`] on the root beside [`Humanoid`] and the bones
+//! are spawned from it and wired up the same way, with no glTF loader and no scene in the build.
+//! [`SkeletonSpec::stickman`] is the shipped model's own skeleton; a game with other proportions
+//! describes its own, bone for bone, under the same names.
 
 use bevy::prelude::*;
+#[cfg(feature = "gltf")]
 use bevy::world_serialization::WorldInstanceReady;
 
 use crate::ik::IkChain;
@@ -108,6 +117,171 @@ pub struct LimbTargets {
 /// shoulder. See `wire_up_rig` for how this was arrived at.
 pub const HAND_REST: Vec3 = Vec3::new(0.22, 0.62, 0.0);
 
+/// One bone of a [`SkeletonSpec`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoneSpec {
+    /// The name the rig looks it up by, with the `.L`/`.R` suffix where it has one.
+    pub name: String,
+    /// Index of the parent bone in [`SkeletonSpec::bones`]; `None` hangs it off the rig root.
+    pub parent: Option<usize>,
+    /// The rest pose, relative to the parent. A bone points along its own `+Y`, at its child — the
+    /// glTF convention, which the IK relies on (it measures a bone from where its child sits).
+    pub rest: Transform,
+}
+
+/// A skeleton described in code, built under the rig root instead of loaded from a glTF.
+///
+/// Goes on the rig root, beside [`Humanoid`]: the bones are spawned when it is added and the rig
+/// is wired up exactly as a loaded one would be, so [`RigReady`] and everything after it works the
+/// same. The bones carry a [`Name`], a [`Transform`] and nothing else — what to draw on them is the
+/// game's business.
+///
+/// The bones a [`Humanoid`] needs are its foot, hand and torso bones with `.L`/`.R` suffixes, each
+/// foot and hand two parents below its hip or shoulder, as in [`SkeletonSpec::stickman`]. **`.L` is
+/// the rig's `+X` side**, as it is on the shipped model, whose figure faces `-Z` — so `.L` is the
+/// figure's own right. Every `[left, right]` pair in this crate means `[.L, .R]`.
+#[derive(Component, Clone, Debug, PartialEq)]
+pub struct SkeletonSpec {
+    pub bones: Vec<BoneSpec>,
+    /// Where the `.L` hand hangs at rest in the rig root's space; the `.R` hand is mirrored.
+    /// [`HAND_REST`] for the shipped model.
+    pub hand_rest: Vec3,
+}
+
+impl SkeletonSpec {
+    /// The shipped model's skeleton (`assets/stickman.glb`), bone for bone.
+    pub fn stickman() -> Self {
+        let mut spec = SkeletonSpec {
+            bones: Vec::new(),
+            hand_rest: HAND_REST,
+        };
+        use std::f32::consts::FRAC_1_SQRT_2;
+        let q = |x: f32, y: f32, z: f32, w: f32| Quat::from_xyzw(x, y, z, w).normalize();
+        let armature = spec.push("RigArmature", None, Transform::from_xyz(0.0, 0.8766, 0.0));
+        for (side, sign) in [("L", 1.0), ("R", -1.0)] {
+            let leg = spec.push(
+                &format!("Leg.{side}"),
+                Some(armature),
+                Transform::from_xyz(0.0, 0.1254, 0.0).with_rotation(q(
+                    0.0,
+                    0.0,
+                    -sign * 0.9858,
+                    0.168,
+                )),
+            );
+            let lower = spec.push(
+                &format!("LowerLeg.{side}"),
+                Some(leg),
+                Transform::from_xyz(0.0, 0.5952, 0.0).with_rotation(q(
+                    0.0,
+                    0.0,
+                    sign * 0.0141,
+                    0.9999,
+                )),
+            );
+            spec.push(
+                &format!("Foot.{side}"),
+                Some(lower),
+                Transform::from_xyz(0.0, 0.4473, 0.0).with_rotation(q(
+                    -FRAC_1_SQRT_2,
+                    0.0,
+                    0.0,
+                    FRAC_1_SQRT_2,
+                )),
+            );
+        }
+        let torso = spec.push(
+            "Torso",
+            Some(armature),
+            Transform::from_xyz(0.0, 0.1283, 0.0),
+        );
+        spec.push("Head", Some(torso), Transform::from_xyz(0.0, 0.4492, 0.0));
+        for (side, sign) in [("L", 1.0), ("R", -1.0)] {
+            let arm = spec.push(
+                &format!("Arm.{side}"),
+                Some(torso),
+                Transform::from_xyz(0.0, 0.4492, 0.0).with_rotation(q(
+                    0.0,
+                    0.0,
+                    -sign * FRAC_1_SQRT_2,
+                    FRAC_1_SQRT_2,
+                )),
+            );
+            let upper = spec.push(
+                &format!("UpperArm.{side}"),
+                Some(arm),
+                Transform::from_xyz(0.0, 0.4143, 0.0),
+            );
+            spec.push(
+                &format!("Hand.{side}"),
+                Some(upper),
+                Transform::from_xyz(0.0, 0.391, 0.0).with_rotation(q(
+                    0.0,
+                    0.0,
+                    sign * FRAC_1_SQRT_2,
+                    FRAC_1_SQRT_2,
+                )),
+            );
+        }
+        spec
+    }
+
+    /// Add a bone, returning its index for children to name as their parent.
+    pub fn push(&mut self, name: &str, parent: Option<usize>, rest: Transform) -> usize {
+        self.bones.push(BoneSpec {
+            name: name.into(),
+            parent,
+            rest,
+        });
+        self.bones.len() - 1
+    }
+
+    /// The index of the bone called `name`.
+    pub fn index(&self, name: &str) -> Option<usize> {
+        self.bones.iter().position(|bone| bone.name == name)
+    }
+
+    /// A bone's rest pose in the rig root's space.
+    pub fn rest_in_root(&self, index: usize) -> Transform {
+        let mut transform = Transform::IDENTITY;
+        let mut at = Some(index);
+        while let Some(i) = at {
+            transform = self.bones[i].rest * transform;
+            at = self.bones[i].parent;
+        }
+        transform
+    }
+}
+
+/// The rotation of a bone pointing along `direction` (its `+Y`) whose `-Z` is turned as close to
+/// `forward` as that allows — for describing a [`SkeletonSpec`] by where its joints are rather than
+/// by angles.
+pub fn bone_facing(direction: Vec3, forward: Vec3) -> Quat {
+    let y = direction.normalize_or(Vec3::Y);
+    let mut back = -(forward - y * forward.dot(y));
+    if back.length_squared() < 1e-8 {
+        back = y.any_orthonormal_vector();
+    }
+    let z = back.normalize();
+    let x = y.cross(z);
+    Quat::from_mat3(&Mat3::from_cols(x, y, z)).normalize()
+}
+
+/// On a rig root whose bones were built from its [`SkeletonSpec`]: the bone entities, in the
+/// spec's order.
+#[derive(Component, Clone, Debug)]
+pub struct BuiltSkeleton {
+    pub bones: Vec<Entity>,
+}
+
+impl BuiltSkeleton {
+    /// The entity of the bone called `name` in `spec`.
+    pub fn bone(&self, spec: &SkeletonSpec, name: &str) -> Option<Entity> {
+        spec.index(name)
+            .and_then(|index| self.bones.get(index).copied())
+    }
+}
+
 /// Marks an entity a foot is trying to reach. Placed by the gait, read by the IK.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct FootTarget {
@@ -145,10 +319,29 @@ impl Legs {
     /// With it, an over-driven character's feet skid, which is both visible and what really happens
     /// to someone on a too-fast treadmill.
     pub fn reachable(&self, body: &GlobalTransform, target: Vec3) -> Vec3 {
+        self.reachable_from(body, self.hip, target)
+    }
+
+    /// [`Legs::reachable`] for one particular leg.
+    ///
+    /// [`Legs::hip`] is measured off the `.L` leg. On the shipped model both legs hang from one
+    /// point on the centreline, so it serves either; a skeleton with its hips apart has the `.R`
+    /// hip mirrored across the root, and clamping that foot against the other hip would pull it
+    /// towards the wrong side.
+    pub fn reachable_side(&self, body: &GlobalTransform, target: Vec3, is_left: bool) -> Vec3 {
+        let hip = if is_left {
+            self.hip
+        } else {
+            self.hip * Vec3::new(-1.0, 1.0, 1.0)
+        };
+        self.reachable_from(body, hip, target)
+    }
+
+    fn reachable_from(&self, body: &GlobalTransform, hip: Vec3, target: Vec3) -> Vec3 {
         // A hair inside, because a leg at exactly full extension is a straight leg and reads as a
         // limp: the knee has no bend direction left to be drawn to the pole.
         let limit = self.reach * 0.98;
-        let hip = body.transform_point(self.hip);
+        let hip = body.transform_point(hip);
         let drop = hip.y - target.y;
         let flat = Vec3::new(target.x - hip.x, 0.0, target.z - hip.z);
         // Nothing at this height is reachable at all — the floor fell away. Put the foot as far
@@ -182,13 +375,17 @@ pub struct RigPlugin;
 
 impl Plugin for RigPlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(wire_up_rig)
+        #[cfg(feature = "gltf")]
+        app.add_observer(wire_up_rig);
+        app.add_observer(build_skeleton)
+            .add_observer(drop_foot_targets)
             // Not in the observer: see [`measure_legs`].
             .add_systems(Update, measure_legs);
     }
 }
 
 /// Walk the loaded skeleton, hang IK chains off both ankles and both wrists, and mark it ready.
+#[cfg(feature = "gltf")]
 fn wire_up_rig(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
@@ -202,11 +399,102 @@ fn wire_up_rig(
     let Ok(config) = humanoids.get(root) else {
         return;
     };
+    let body = globals
+        .get(root)
+        .copied()
+        .unwrap_or(GlobalTransform::IDENTITY);
+    wire_rig(
+        &mut commands,
+        root,
+        config,
+        body,
+        HAND_REST,
+        |name| find_bone(root, name, &children, &names),
+        |entity| {
+            locals
+                .get(entity)
+                .map(|local| local.rotation)
+                .unwrap_or_default()
+        },
+    );
+}
 
+/// Spawn the bones a [`SkeletonSpec`] describes, and wire them up as [`wire_up_rig`] does a loaded
+/// model's.
+///
+/// In the observer, so the rig is ready the same frame the root was spawned. The bones are only
+/// commands at this point — which is why the wiring is handed their entities and rest poses here
+/// rather than finding them by walking the hierarchy.
+fn build_skeleton(
+    add: On<Add<SkeletonSpec>>,
+    mut commands: Commands,
+    rigs: Query<(&SkeletonSpec, Option<&Humanoid>, Option<&GlobalTransform>)>,
+) {
+    let root = add.entity;
+    let Ok((spec, config, body)) = rigs.get(root) else {
+        return;
+    };
+    let mut bones: Vec<Entity> = Vec::with_capacity(spec.bones.len());
+    for bone in &spec.bones {
+        let parent = bone
+            .parent
+            .and_then(|index| bones.get(index).copied())
+            .unwrap_or(root);
+        #[cfg_attr(not(feature = "view"), allow(unused_mut))]
+        let mut entity = commands.spawn((Name::new(bone.name.clone()), bone.rest, ChildOf(parent)));
+        // So that meshes hung on a bone inherit the rig's visibility; without it every mesh below
+        // a bone is a hierarchy with a hole in it, which Bevy warns about and does not hide.
+        #[cfg(feature = "view")]
+        entity.insert(Visibility::default());
+        bones.push(entity.id());
+    }
+    let built = BuiltSkeleton { bones };
+    let config = config.cloned().unwrap_or_default();
+    wire_rig(
+        &mut commands,
+        root,
+        &config,
+        body.copied().unwrap_or(GlobalTransform::IDENTITY),
+        spec.hand_rest,
+        |name| built.bone(spec, name),
+        |entity| {
+            built
+                .bones
+                .iter()
+                .position(|bone| *bone == entity)
+                .map_or(Quat::IDENTITY, |index| spec.bones[index].rest.rotation)
+        },
+    );
+    commands.entity(root).insert(built);
+}
+
+/// A rig's foot targets live in world space, not under the rig, so nothing despawns them with it.
+fn drop_foot_targets(
+    remove: On<Remove<LimbTargets>>,
+    mut commands: Commands,
+    rigs: Query<&LimbTargets>,
+) {
+    if let Ok(targets) = rigs.get(remove.entity) {
+        for foot in targets.feet {
+            commands.entity(foot).try_despawn();
+        }
+    }
+}
+
+/// Hang IK chains off both ankles and both wrists of a skeleton, and mark it ready.
+fn wire_rig(
+    commands: &mut Commands,
+    root: Entity,
+    config: &Humanoid,
+    body: GlobalTransform,
+    hand_rest: Vec3,
+    find_bone: impl Fn(&str) -> Option<Entity>,
+    rest_rotation: impl Fn(Entity) -> Quat,
+) {
     // Every bone up front, so a rig with a renamed bone fails once and loudly rather than as four
     // systems that quietly do nothing.
     let find = |suffixed: String| {
-        let found = find_bone(root, &suffixed, &children, &names);
+        let found = find_bone(&suffixed);
         if found.is_none() {
             warn!("stickman rig {root}: no bone named {suffixed:?}");
         }
@@ -220,11 +508,6 @@ fn wire_up_rig(
     ) else {
         return;
     };
-
-    let body = globals
-        .get(root)
-        .copied()
-        .unwrap_or(GlobalTransform::IDENTITY);
 
     let mut feet = [Entity::PLACEHOLDER; 2];
     let mut knee_poles = [Entity::PLACEHOLDER; 2];
@@ -288,7 +571,7 @@ fn wire_up_rig(
             .id();
         let target = commands
             .spawn((
-                Transform::from_translation(HAND_REST * Vec3::new(side, 1.0, 1.0)),
+                Transform::from_translation(hand_rest * Vec3::new(side, 1.0, 1.0)),
                 ChildOf(root),
             ))
             .id();
@@ -301,10 +584,7 @@ fn wire_up_rig(
     // warns and carries on rather than refusing to wire the rig up at all.
     match find(config.torso_bone.clone()) {
         Some(entity) => {
-            let rest = locals
-                .get(entity)
-                .map(|local| local.rotation)
-                .unwrap_or_default();
+            let rest = rest_rotation(entity);
             commands.entity(root).insert(TorsoBone { entity, rest });
         }
         None => warn!("stickman rig {root}: no torso bone, it will not lean into its walk"),
@@ -336,13 +616,25 @@ fn wire_up_rig(
 /// every bone reads as the origin — measured, that gave a leg 0 m long and a hip at the world
 /// origin, which the gait then dutifully clamped every foot target to, three metres from the body.
 /// The bug looked like a broken clamp and was a stale transform.
+///
+/// Once measured, the gait puts the feet down on the ground under the rig, as a landing does —
+/// see `gait::land`.
 fn measure_legs(
     mut commands: Commands,
-    rigs: Query<(Entity, &Humanoid, &FootBones, &GlobalTransform), (With<RigReady>, Without<Legs>)>,
+    rigs: Query<
+        (
+            Entity,
+            Option<&Humanoid>,
+            &FootBones,
+            &GlobalTransform,
+            Has<BuiltSkeleton>,
+        ),
+        (With<RigReady>, Without<Legs>),
+    >,
     parents: Query<&ChildOf>,
     globals: Query<&GlobalTransform>,
 ) {
-    for (root, config, feet, body) in &rigs {
+    for (root, config, feet, body, built) in &rigs {
         let measure = || {
             let foot = feet.left;
             let knee = parents.get(foot).map(ChildOf::parent).ok()?;
@@ -360,9 +652,12 @@ fn measure_legs(
             Some(legs) if legs.reach > 1e-3 => {
                 commands.entity(root).insert(legs);
             }
+            // Built this frame: its transforms have not been propagated yet, so every bone still
+            // reads as the origin. Wiring it up already found every bone it needs.
+            _ if built => {}
             _ => warn!(
                 "stickman rig {root}: no knee and hip above {:?}.L, feet will not be reach-limited",
-                config.foot_bone,
+                config.map_or("Foot".into(), |c| c.foot_bone.clone()),
             ),
         }
     }
@@ -386,4 +681,141 @@ pub fn find_bone(
         list.iter()
             .find_map(|child| find_bone(child, name, children, names))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gait::{Gait, GaitPlugin, Ground, GroundCallback, Grounded};
+    use crate::ik::IkPlugin;
+    use crate::pose::PosePlugin;
+
+    fn app() -> App {
+        let mut app = App::new();
+        app.add_plugins((
+            MinimalPlugins,
+            TransformPlugin,
+            RigPlugin,
+            IkPlugin,
+            GaitPlugin,
+            PosePlugin,
+        ));
+        app
+    }
+
+    fn spawn(app: &mut App, at: Vec3, gait: Gait) -> Entity {
+        app.world_mut()
+            .spawn((
+                Transform::from_translation(at),
+                Humanoid::default(),
+                gait,
+                SkeletonSpec::stickman(),
+            ))
+            .id()
+    }
+
+    /// The shipped skeleton in code measures as the model does: a leg 0.595 + 0.447 long from a
+    /// hip on the centreline a metre up.
+    #[test]
+    fn a_built_stickman_is_wired_and_measured() {
+        let mut app = app();
+        let root = spawn(&mut app, Vec3::new(10.0, 0.0, 5.0), Gait::default());
+        for _ in 0..3 {
+            app.update();
+        }
+        let world = app.world();
+        assert!(world.entity(root).contains::<RigReady>());
+        let legs = *world
+            .entity(root)
+            .get::<Legs>()
+            .expect("legs were not measured");
+        assert!((legs.reach - 1.0425).abs() < 1e-3, "{}", legs.reach);
+        assert!(
+            legs.hip.distance(Vec3::new(0.0, 1.002, 0.0)) < 1e-3,
+            "{:?}",
+            legs.hip
+        );
+        assert!(world.entity(root).contains::<TorsoBone>());
+    }
+
+    /// Wired the frame it was spawned, before its transform was propagated, a built rig still
+    /// starts with its feet under it rather than at the world origin.
+    #[test]
+    fn a_built_rig_starts_with_its_feet_under_it() {
+        let mut app = app();
+        let at = Vec3::new(10.0, 0.0, 5.0);
+        let root = spawn(&mut app, at, Gait::default());
+        for _ in 0..3 {
+            app.update();
+        }
+        let targets = *app.world().entity(root).get::<LimbTargets>().unwrap();
+        for foot in targets.feet {
+            let foot = app
+                .world()
+                .entity(foot)
+                .get::<Transform>()
+                .unwrap()
+                .translation;
+            assert!(foot.distance(at) < 0.5, "a foot started at {foot:?}");
+        }
+    }
+
+    /// Foot targets live in world space; despawning the rig takes them with it.
+    #[test]
+    fn foot_targets_go_with_the_rig() {
+        let mut app = app();
+        let root = spawn(&mut app, Vec3::ZERO, Gait::default());
+        app.update();
+        let targets = *app.world().entity(root).get::<LimbTargets>().unwrap();
+        app.world_mut().entity_mut(root).despawn();
+        app.update();
+        for foot in targets.feet {
+            assert!(
+                app.world().get_entity(foot).is_err(),
+                "a foot target outlived its rig"
+            );
+        }
+    }
+
+    /// `Ground::Callback` puts the feet where the app's own trace says the ground is.
+    #[test]
+    fn the_ground_callback_is_the_ground() {
+        let mut app = app();
+        app.insert_resource(GroundCallback::new(|from, reach| {
+            (from.y - reach < 0.3).then_some(Vec3::new(from.x, 0.3, from.z))
+        }));
+        let root = spawn(
+            &mut app,
+            Vec3::new(0.0, 0.3 - HIP_DROP, 0.0),
+            Gait {
+                ground: Ground::Callback,
+                ..default()
+            },
+        );
+        app.update();
+        app.update();
+        // A landing puts both feet straight down onto the ground.
+        app.world_mut().entity_mut(root).insert(Grounded(false));
+        app.update();
+        app.world_mut().entity_mut(root).insert(Grounded(true));
+        app.update();
+        let targets = *app.world().entity(root).get::<LimbTargets>().unwrap();
+        for foot in targets.feet {
+            let y = app
+                .world()
+                .entity(foot)
+                .get::<Transform>()
+                .unwrap()
+                .translation
+                .y;
+            assert!((y - 0.3).abs() < 1e-4, "a foot landed at {y}");
+        }
+    }
+
+    #[test]
+    fn a_bone_faces_where_it_is_told() {
+        let rotation = bone_facing(Vec3::NEG_Y, Vec3::NEG_Z);
+        assert!((rotation * Vec3::Y).distance(Vec3::NEG_Y) < 1e-5);
+        assert!((rotation * Vec3::NEG_Z).distance(Vec3::NEG_Z) < 1e-5);
+    }
 }

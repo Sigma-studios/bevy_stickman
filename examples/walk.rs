@@ -1,4 +1,4 @@
-//! A stickman walking on avian 0.7.
+//! A stickman walking on avian 0.8.
 //!
 //! ```text
 //! cargo run --example walk

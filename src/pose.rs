@@ -227,11 +227,21 @@ impl Plugin for PosePlugin {
         app.add_systems(
             PostUpdate,
             aim_limbs
+                .in_set(PoseSystems)
                 .after(TransformSystems::Propagate)
                 .before(IkSystems),
         );
     }
 }
+
+/// Where each rig's [`StickmanPose`] becomes aims on its chains: `PostUpdate`, after transform
+/// propagation and before [`IkSystems`].
+///
+/// A game that works its pose out from where the bones are *this* frame — a hand reaching from
+/// the shoulder as the body leans — writes the pose `.after(TransformSystems::Propagate)` and
+/// `.before(PoseSystems)`, and the limbs follow in the same frame.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PoseSystems;
 
 /// Turn each rig's pose into world-space aims on its four chains.
 fn aim_limbs(

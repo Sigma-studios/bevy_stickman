@@ -43,7 +43,7 @@ impl Material for StickmanMaterial {
         // would make every consumer copy the shader into their own assets folder and keep it in
         // sync. The mesh and the glTF still have to be copied — see the crate docs — but a shader
         // nobody is meant to edit does not.
-        "embedded://bevy_stickman/shaders/stickman.wgsl".into()
+        "embedded://bevy_stickman/shaders/stickman.wesl".into()
     }
 
     fn alpha_mode(&self) -> AlphaMode {
@@ -73,7 +73,7 @@ pub struct StickmanMaterialPlugin;
 
 impl Plugin for StickmanMaterialPlugin {
     fn build(&self, app: &mut App) {
-        embedded_asset!(app, "src/", "shaders/stickman.wgsl");
+        embedded_asset!(app, "src/", "shaders/stickman.wesl");
         app.add_plugins(MaterialPlugin::<StickmanMaterial>::default())
             .add_observer(swap_materials)
             .add_systems(Update, recolor);

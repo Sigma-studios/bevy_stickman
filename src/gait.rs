@@ -52,6 +52,13 @@ use crate::rig::{FootTarget, Legs, RigReady, TorsoBone};
 pub enum Ground {
     /// A flat floor at this height, everywhere. No physics world needed.
     Plane(f32),
+    /// Whatever the app's [`GroundCallback`] says is there.
+    ///
+    /// For a game that has a world to stand on and its own way of tracing it — a map format with
+    /// its own collision, a physics engine other than avian — and no reason to build a second
+    /// physics world just for the feet. Without the resource the feet stay where they were asked
+    /// to be, as they do over a gap.
+    Callback,
     /// Whatever an avian ray hits on these layers.
     ///
     /// **A rig parented to a character controller needs a mask.** The ray already skips the rig
@@ -115,13 +122,36 @@ impl Running {
 #[derive(Component, Clone, Copy, Debug)]
 struct InAir;
 
+/// The app's own ground test, for [`Ground::Callback`].
+///
+/// Called with a point above where a foot wants to go and how far down to look, it answers with
+/// the point on the ground straight below, or `None` when there is nothing within reach. Called a
+/// couple of times per step and, for a running rig, once per swinging foot per frame — a ray down,
+/// not a sweep, is all it is asked for.
+///
+/// ```ignore
+/// app.insert_resource(GroundCallback::new(move |from, reach| {
+///     my_world.ray_down(from, reach).map(|hit| hit.point)
+/// }));
+/// ```
+#[derive(Resource, Clone)]
+pub struct GroundCallback(pub std::sync::Arc<dyn Fn(Vec3, f32) -> Option<Vec3> + Send + Sync>);
+
+impl GroundCallback {
+    pub fn new(probe: impl Fn(Vec3, f32) -> Option<Vec3> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(probe))
+    }
+}
+
 /// The ground, however this build finds it.
 #[derive(SystemParam)]
 pub struct GroundProbe<'w, 's> {
+    /// Optional, so a build with avian in it can still walk on a plane or a callback without a
+    /// physics world.
     #[cfg(feature = "avian")]
-    spatial: SpatialQuery<'w, 's>,
-    #[cfg(not(feature = "avian"))]
-    _unused: std::marker::PhantomData<(&'w (), &'s ())>,
+    spatial: Option<SpatialQuery<'w, 's>>,
+    callback: Option<Res<'w, GroundCallback>>,
+    _unused: std::marker::PhantomData<&'s ()>,
 }
 
 /// How a rig walks. Goes on the rig root, alongside [`Humanoid`](crate::rig::Humanoid).
@@ -229,7 +259,7 @@ pub struct Stepping {
 ///
 /// Kept separate from avian's `LinearVelocity` on purpose: a remote player in a networked game is
 /// interpolated rather than simulated and has no rigid body at all, but still has to walk.
-#[derive(Component, Clone, Copy, Debug, Default)]
+#[derive(Component, Clone, Copy, Debug, Default, PartialEq)]
 pub struct GaitVelocity(pub Vec3);
 
 pub struct GaitPlugin;
@@ -392,7 +422,7 @@ fn start_steps(
                 let point = drop_to_ground(&probe, point, gait, rig);
                 // Last, and after the ground: a target the leg cannot reach is not a target, it is
                 // a straight leg. See [`Legs::reachable`].
-                legs.map_or(point, |legs| legs.reachable(body, point))
+                legs.map_or(point, |legs| legs.reachable_side(body, point, foot.is_left))
             };
             let wanted = ground(here);
 
@@ -429,8 +459,16 @@ fn start_steps(
 fn drop_to_ground(probe: &GroundProbe, at: Vec3, gait: &Gait, rig: Entity) -> Vec3 {
     match gait.ground {
         Ground::Plane(height) => {
-            let _ = (probe, rig);
+            let _ = rig;
             Vec3::new(at.x, height, at.z)
+        }
+        Ground::Callback => {
+            let from = at + Vec3::Y * gait.ground_reach * 0.5;
+            probe
+                .callback
+                .as_ref()
+                .and_then(|callback| (callback.0)(from, gait.ground_reach))
+                .unwrap_or(at)
         }
         #[cfg(feature = "avian")]
         Ground::Raycast(layers) => {
@@ -438,7 +476,10 @@ fn drop_to_ground(probe: &GroundProbe, at: Vec3, gait: &Gait, rig: Entity) -> Ve
             let filter = SpatialQueryFilter::from_mask(layers).with_excluded_entities([rig]);
             probe
                 .spatial
-                .cast_ray(from, Dir3::NEG_Y, gait.ground_reach, true, &filter)
+                .as_ref()
+                .and_then(|spatial| {
+                    spatial.cast_ray(from, Dir3::NEG_Y, gait.ground_reach, true, &filter)
+                })
                 .map(|hit| from + Vec3::NEG_Y * hit.distance)
                 .unwrap_or(at)
         }
@@ -527,7 +568,8 @@ fn run(
                 at.y += gait.run_step_height * (std::f32::consts::PI * along).sin();
                 at
             };
-            transform.translation = legs.map_or(at, |legs| legs.reachable(body, at));
+            transform.translation =
+                legs.map_or(at, |legs| legs.reachable_side(body, at, foot.is_left));
         }
     }
 }
@@ -540,7 +582,8 @@ pub fn hang(is_left: bool, gait: &Gait, legs: Option<&Legs>) -> Vec3 {
         (legs.hip, legs.reach)
     });
     Vec3::new(
-        hip.x + side * gait.stance_width * 0.8,
+        // The hip is the `.L` one; a skeleton with its hips apart mirrors it for the `.R` foot.
+        side * hip.x.abs().max(gait.stance_width * 0.8),
         hip.y - reach * gait.air_tuck,
         // A little forward, so the knees bend the way knees bend.
         -0.08,
@@ -559,20 +602,26 @@ fn land(
             Entity,
             &GlobalTransform,
             &Gait,
-            &Grounded,
+            Option<&Grounded>,
             Has<InAir>,
-            Option<&Legs>,
+            Option<Ref<Legs>>,
         ),
-        With<RigReady>,
+        (With<RigReady>, Without<FootTarget>),
     >,
-    mut targets: Query<(Entity, &FootTarget, &mut Transform)>,
+    mut targets: Query<(Entity, &FootTarget, &mut Transform, &mut GlobalTransform)>,
     probe: GroundProbe,
 ) {
     for (rig, body, gait, grounded, in_air, legs) in &rigs {
-        match (grounded.0, in_air) {
+        let grounded = grounded.copied().unwrap_or_default();
+        // A rig just measured stands where it was wired up, which was before anything knew
+        // where it is — the world origin, for a rig built under a body somewhere else, or the
+        // root's own height rather than the ground. It lands, the first time it can.
+        let fresh = legs.as_ref().is_some_and(Ref::is_added) && grounded.0 && !in_air;
+        let legs = legs.as_deref();
+        match (grounded.0, in_air || fresh) {
             (false, false) => {
                 commands.entity(rig).insert(InAir).remove::<Running>();
-                for (entity, foot, _) in &targets {
+                for (entity, foot, _, _) in &targets {
                     if foot.rig == rig {
                         commands.entity(entity).remove::<Stepping>();
                     }
@@ -581,13 +630,19 @@ fn land(
             (true, true) => {
                 commands.entity(rig).remove::<InAir>();
                 let (_, facing, translation) = body.to_scale_rotation_translation();
-                for (_, foot, mut transform) in &mut targets {
+                for (entity, foot, mut transform, mut global) in &mut targets {
                     if foot.rig != rig {
                         continue;
                     }
+                    commands.entity(entity).remove::<Stepping>();
                     let here = stance(translation, facing, Vec3::ZERO, foot.is_left, gait);
                     let point = drop_to_ground(&probe, here, gait, rig);
-                    transform.translation = legs.map_or(point, |legs| legs.reachable(body, point));
+                    transform.translation =
+                        legs.map_or(point, |legs| legs.reachable_side(body, point, foot.is_left));
+                    // And the global, which is what the walk reads a foot's position from: left
+                    // stale, the walk saw the foot still hanging where it was in the air and
+                    // stepped it down from there, one foot landing a step after the other.
+                    *global = GlobalTransform::from(*transform);
                 }
             }
             _ => {}

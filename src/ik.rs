@@ -48,6 +48,12 @@ pub struct IkChain {
     /// dive simply reaches somewhere else for as long as it wants to. Set by
     /// [`crate::pose::StickmanPose`]; anything else may set it too.
     pub aim: Option<Aim>,
+    /// Hold the end bone at this world rotation, whatever the two bones above it are doing.
+    ///
+    /// `None` leaves the end bone at its own local rotation, so it turns with the limb — a hand
+    /// following its forearm. A foot wants the opposite: flat on the floor while the shin swings
+    /// over it. Set outright in the same solve, so it costs nothing and is never a frame behind.
+    pub end_rotation: Option<Quat>,
 }
 
 /// A world-space override for one chain: where to reach and where to bend, and how much.
@@ -68,6 +74,7 @@ impl IkChain {
             pole_angle: 0.0,
             enabled: true,
             aim: None,
+            end_rotation: None,
         }
     }
 
@@ -207,8 +214,8 @@ pub fn solve_chains(
         };
         let (upper_axis, lower_axis) = (joint_local.translation, end_local.translation);
         let rest = rest.copied().unwrap_or_else(|| {
-            let normal = two_bone::solve(root_at, end_at, pole.translation(), upper, lower, 0.0)
-                .normal;
+            let normal =
+                two_bone::solve(root_at, end_at, pole.translation(), upper, lower, 0.0).normal;
             let rest = IkRest {
                 upper: root_global.rotation().inverse() * normal,
                 lower: joint_global.rotation().inverse() * normal,
@@ -219,10 +226,18 @@ pub fn solve_chains(
 
         // Set outright, never swung from last frame's rotation: a swing leaves the roll to
         // whatever path the limb took to get here, and it drifts. See [`two_bone::orient`].
-        let root_solved =
-            two_bone::orient(upper_axis, rest.upper, solved.joint - root_at, solved.normal);
-        let joint_solved =
-            two_bone::orient(lower_axis, rest.lower, solved.end - solved.joint, solved.normal);
+        let root_solved = two_bone::orient(
+            upper_axis,
+            rest.upper,
+            solved.joint - root_at,
+            solved.normal,
+        );
+        let joint_solved = two_bone::orient(
+            lower_axis,
+            rest.lower,
+            solved.end - solved.joint,
+            solved.normal,
+        );
 
         // Back into the hierarchy's local space.
         let above = above_root
@@ -234,6 +249,11 @@ pub fn solve_chains(
         }
         if let Ok(mut transform) = locals.get_mut(joint) {
             transform.rotation = root_solved.inverse() * joint_solved;
+        }
+        if let Some(wanted) = chain.end_rotation
+            && let Ok(mut transform) = locals.get_mut(end)
+        {
+            transform.rotation = joint_solved.inverse() * wanted;
         }
 
         if *IK_DEBUG {
@@ -472,7 +492,11 @@ mod tests {
         let knee = app.world().entity(ankle).get::<ChildOf>().unwrap().parent();
         let hip = app.world().entity(knee).get::<ChildOf>().unwrap().parent();
         let rotation = |app: &App, bone: Entity| {
-            app.world().entity(bone).get::<Transform>().unwrap().rotation
+            app.world()
+                .entity(bone)
+                .get::<Transform>()
+                .unwrap()
+                .rotation
         };
         let move_to = |app: &mut App, at: Vec3| {
             app.world_mut()
@@ -501,7 +525,10 @@ mod tests {
 
         for (bone, before, what) in [(hip, hip_before, "hip"), (knee, knee_before, "knee")] {
             let drift = rotation(&app, bone).angle_between(before).to_degrees();
-            assert!(drift < 0.1, "the {what} came back {drift:.1}° off where it started");
+            assert!(
+                drift < 0.1,
+                "the {what} came back {drift:.1}° off where it started"
+            );
         }
     }
 }

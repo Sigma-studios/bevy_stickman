@@ -10,18 +10,36 @@ repository = "https://github.com/Sigma-studios/bevy_stickman"
 [workspace]
 
 [features]
-default = ["avian"]
+default = ["avian", "gltf", "view"]
 # Find the ground by casting rays into an avian world. Without it a rig can only stand on a flat
 # plane at a known height — which is all a game with a flat floor needs, and it spares that game a
 # physics world it would otherwise carry only for its feet.
 avian = ["dep:avian3d"]
+# The shipped model: wire a rig up from a loaded glTF scene (`assets/stickman.glb`) and draw it in
+# the flat stickman material. Without it a rig is built from a [`rig::SkeletonSpec`] in code — a
+# game that hangs its own meshes on the bones needs neither glTF loading nor the material, and on
+# the web that is a real saving.
+gltf = [
+    "bevy/bevy_gltf",
+    "bevy/bevy_world_serialization",
+    "bevy/bevy_pbr",
+    "bevy/bevy_render",
+    "bevy/bevy_shader",
+    "bevy/bevy_asset",
+]
+# `StickmanViewPlugin`: render layers propagated into the rig.
+view = ["bevy/bevy_camera"]
 
 [dependencies]
-bevy = "0.19"
-avian3d = { version = "0.7", optional = true }
+# No default features: this crate is a dependency, and asking for bevy's defaults here would hand
+# every game that uses it the whole of bevy whatever it turned off itself. What the optional parts
+# need is asked for by the features above.
+bevy = { version = "0.20", default-features = false, features = ["std", "bevy_log"] }
+avian3d = { version = "0.8", optional = true, default-features = false, features = ["3d", "parry-f32"] }
 
 [dev-dependencies]
-avian3d = "0.7"
+bevy = { version = "0.20", features = ["png"] }
+avian3d = "0.8"
 
 [[example]]
 name = "walk"
@@ -29,6 +47,7 @@ required-features = ["avian"]
 
 [[example]]
 name = "actions"
+required-features = ["gltf"]
 
 [lints.clippy]
 # Bevy injects system arguments, so systems naturally take more than seven.
